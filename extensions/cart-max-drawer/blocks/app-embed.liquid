@@ -94,9 +94,14 @@
     // Match both /cart/add.js AND /cart/add (Dawn uses the non-.js form)
     var CART_PATTERNS = ['/cart/add', '/cart/update', '/cart/change', '/cart/clear'];
 
+    // Market/locale-prefixed storefronts post to e.g. /en-in/cart/add.js.
+    var LOCALE_PREFIX = /^\/[a-z]{2}(?:-[a-z]{2,4})?(?=\/cart\/)/i;
+    function cartPath(url) {
+      return new URL(url, window.location.origin).pathname.replace(LOCALE_PREFIX, '');
+    }
     function isCartEndpoint(url) {
       try {
-        var path = new URL(url, window.location.origin).pathname;
+        var path = cartPath(url);
         return CART_PATTERNS.some(function(ep) {
           return path === ep || path === ep + '.js';
         });
@@ -105,6 +110,26 @@
           return url.indexOf(ep) !== -1;
         });
       }
+    }
+
+    function isAddEndpoint(url) {
+      try {
+        var path = cartPath(url);
+        return path === '/cart/add' || path === '/cart/add.js';
+      } catch(e) { return false; }
+    }
+
+    function requestMethod(input, init) {
+      var m = (init && init.method) || (typeof Request !== 'undefined' && input instanceof Request ? input.method : '') || 'GET';
+      return String(m).toUpperCase();
+    }
+
+    // Theme add-to-cart STARTED: lets the drawer open immediately instead of
+    // waiting ~1s for /cart/add + /cart.js to come back. `cartmax:add-failed`
+    // follows when the add is rejected (e.g. out of stock) so the drawer can
+    // close again.
+    function signalAdd(name, url) {
+      try { window.dispatchEvent(new CustomEvent(name, { detail: { url: url } })); } catch(e) {}
     }
 
     function extractUrl(input) {
@@ -184,7 +209,12 @@
         ? window.__cartmaxInternal
         : isCartxOwnRequest(arguments[0], arguments[1]);
       if (!mine && isCartEndpoint(url)) {
-        ret.then(function() { refreshCart(url); }).catch(function() {});
+        var isAdd = isAddEndpoint(url) && requestMethod(arguments[0], arguments[1]) === 'POST';
+        if (isAdd) signalAdd('cartmax:add-start', url);
+        ret.then(function(res) {
+          if (isAdd && res && !res.ok) signalAdd('cartmax:add-failed', url);
+          refreshCart(url);
+        }).catch(function() { if (isAdd) signalAdd('cartmax:add-failed', url); });
       }
       return ret;
     };
@@ -195,6 +225,7 @@
 
     XMLHttpRequest.prototype.open = function(method, url) {
       this._cartmaxUrl = url;
+      this._cartmaxMethod = String(method || 'GET').toUpperCase();
       return originalXHROpen.apply(this, arguments);
     };
 
@@ -205,7 +236,13 @@
       // The legacy global is still honoured under the kill switch.
       var xhrMine = window.__cartxLegacyInternalGuard ? window.__cartmaxInternal : false;
       if (xhr._cartmaxUrl && isCartEndpoint(xhr._cartmaxUrl) && !xhrMine) {
-        xhr.addEventListener('load', function() { refreshCart(xhr._cartmaxUrl); });
+        var xhrAdd = isAddEndpoint(xhr._cartmaxUrl) && xhr._cartmaxMethod === 'POST';
+        if (xhrAdd) signalAdd('cartmax:add-start', xhr._cartmaxUrl);
+        xhr.addEventListener('load', function() {
+          if (xhrAdd && (xhr.status < 200 || xhr.status >= 300)) signalAdd('cartmax:add-failed', xhr._cartmaxUrl);
+          refreshCart(xhr._cartmaxUrl);
+        });
+        if (xhrAdd) xhr.addEventListener('error', function() { signalAdd('cartmax:add-failed', xhr._cartmaxUrl); });
       }
       return originalXHRSend.apply(this, arguments);
     };

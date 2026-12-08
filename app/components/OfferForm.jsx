@@ -832,7 +832,7 @@ export default forwardRef(function OfferForm(
                   label="Top message"
                   value={barTopMessage}
                   onInput={(e) => setBarTopMessage(e.target.value)}
-                  details="Message above the bar. Use [[ price ]] for remaining amount, and **double asterisks** for bold text"
+                  details="Message above the bar. Use [[ price ]] for the remaining amount or [[ qty ]] for the remaining items, and **double asterisks** for bold text"
                 />
                 <s-text-field
                   label="Ribbon message"

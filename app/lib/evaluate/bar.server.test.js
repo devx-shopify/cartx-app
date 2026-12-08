@@ -46,3 +46,18 @@ describe('buildBar milestone order', () => {
     expect(ids(buildBar(cfg, '/', 0, 0, '₹{{amount}}'))).toEqual(['c2000', 'c799'])
   })
 })
+
+describe('visual milestone top message', () => {
+  const ms = (id, threshold, top) => ({ ...milestone(id, threshold, 'quantity'), top_message: top })
+
+  it('shows the next milestone\'s message with [[ qty ]] resolved', () => {
+    const cfg = config({ milestones: [ms('b1g1', 2, 'Add [[ qty ]] more to get B1G1'), ms('b2g3', 4, 'Add [[ QTY ]] more to get B2G3')] })
+    expect(buildBar(cfg, '/', 349, 1, '₹{{amount}}').top_message).toBe('Add 1 more to get B1G1')
+    expect(buildBar(cfg, '/', 698, 2, '₹{{amount}}').top_message).toBe('Add 2 more to get B2G3')
+  })
+
+  it('stays empty for a milestone without a message (unchanged behaviour)', () => {
+    const cfg = config({ milestones: [milestone('b1g1', 2, 'quantity')] })
+    expect(buildBar(cfg, '/', 349, 1, '₹{{amount}}').top_message).toBeNull()
+  })
+})

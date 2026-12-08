@@ -181,6 +181,9 @@ export const VisualMilestoneSchema = z.object({
   }),
   label: z.string().min(1),
   sub_label: z.string().optional(),
+  // Text above the bar while this milestone is the next goal. Supports
+  // [[ qty ]] (items still needed) and [[ price ]] (amount still needed).
+  top_message: z.string().optional(),
   icon_url: z.string().optional(),
   page_handles: z.array(z.string()).min(1),
   page_targets: z.array(PageTargetSchema).optional(),
