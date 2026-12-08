@@ -42,14 +42,19 @@ function hasConfig() {
 
 // ── Evaluate-cart API ─────────────────────────────────────
 
+// One retry on 429 (rate limited) or 5xx, after the server's Retry-After
+// (capped) plus jitter so a burst of shoppers doesn't retry in lockstep.
+function evalRetryDelay(res) {
+  var ra = Number(res.headers && res.headers.get && res.headers.get('Retry-After')) || 1;
+  return Math.min(ra, 2) * 600 + Math.floor(Math.random() * 400);
+}
+
 export async function callEvaluate(cart) {
   var ctx = getContext();
   if (!ctx.shopId || !ctx.themeId) return null;
-  var res = await fetch(PROXY_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  var payload = JSON.stringify({
       cart: {
+        token: cart.token || '',
         items: cart.items || [],
         total_price: cart.total_price || 0,
         original_total_price: cart.original_total_price || 0,
@@ -66,8 +71,15 @@ export async function callEvaluate(cart) {
       shop_id: ctx.shopId,
       theme_id: String(ctx.themeId),
       money_format: ctx.moneyFormat,
-    }),
-  });
+    });
+  var post = function () {
+    return fetch(PROXY_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload });
+  };
+  var res = await post();
+  if (res.status === 429 || res.status >= 500) {
+    await new Promise(function (r) { setTimeout(r, evalRetryDelay(res)); });
+    res = await post();
+  }
   if (!res.ok) {
     console.error('[cartx] evaluate-cart failed:', res.status, await res.text());
     return null;
@@ -455,9 +467,15 @@ function recomputeBar(serverBar, cart) {
     if (tmpl) {
       var moneyFmt = (_cachedConfig && _cachedConfig.money_format) || '';
       var formatted = formatMoneyTemplate(moneyFmt, remaining);
-      topMessage = tmpl.replace(/\[\[\s*price\s*\]\]/gi, formatted);
+      topMessage = tmpl
+        .replace(/\[\[\s*price\s*\]\]/gi, formatted)
+        .replace(/\[\[\s*qty\s*\]\]/gi, String(Math.max(0, Math.ceil(remaining))));
     } else {
-      topMessage = serverBar.top_message;
+      // No template we can re-resolve. Keep the server's text only while it
+      // still describes the same next tier — otherwise it names a stale goal.
+      var serverNext = null;
+      (serverBar.tiers || []).forEach(function (t) { if (!serverNext && t.state === 'next') serverNext = t; });
+      topMessage = serverNext && serverNext.id === nextTier.id ? serverBar.top_message : null;
     }
   }
 
@@ -469,10 +487,15 @@ function recomputeBar(serverBar, cart) {
 }
 
 function findTopMessage(tierId) {
-  if (!_cachedConfig || !_cachedConfig.offers) return null;
-  for (var i = 0; i < _cachedConfig.offers.length; i++) {
-    var o = _cachedConfig.offers[i];
+  if (!_cachedConfig) return null;
+  var offers = _cachedConfig.offers || [];
+  for (var i = 0; i < offers.length; i++) {
+    var o = offers[i];
     if (o.id === tierId && o.bar && o.bar.top_message) return o.bar.top_message;
+  }
+  var ms = (_cachedConfig.progress_bar && _cachedConfig.progress_bar.visual_milestones) || [];
+  for (var j = 0; j < ms.length; j++) {
+    if (ms[j].id === tierId && ms[j].top_message) return ms[j].top_message;
   }
   return null;
 }
@@ -611,7 +634,21 @@ export function applyOptimisticGifts(cart) {
 // The cached client config carries claim_gifts as { id, trigger } with no
 // product data, so dispatching a raw local result over a server one would blank
 // the claim-gift cards until the next response.
-export function dispatchLocalBar(cart) {
+// True when every tier on the bar counts ITEMS, not money. Item counts don't
+// depend on discounts, so the instant local bar is exact for such a bar even
+// when the cart carries coupons/automatic discounts.
+function barIsQuantityOnly(bar) {
+  var tiers = (bar && bar.tiers) || [];
+  if (!tiers.length) return false;
+  for (var i = 0; i < tiers.length; i++) {
+    if (tiers[i].trigger_type !== 'quantity') return false;
+  }
+  return true;
+}
+
+// opts.quantityOnly: paint only if the bar is item-count based (used for carts
+// with discounts, where a money estimate would be wrong).
+export function dispatchLocalBar(cart, opts) {
   // hasConfig(), not isCacheValid() — this only paints; it never mutates.
   if (!cart || !hasConfig()) return false;
   var ctx = getContext();
@@ -620,6 +657,10 @@ export function dispatchLocalBar(cart) {
     tags: ctx.customerTags,
   });
   if (!localResult) return false;
+  if (opts && opts.quantityOnly) {
+    if (!barIsQuantityOnly(localResult.bar)) return false;
+    if (_lastResult && _lastResult.bar && !barIsQuantityOnly(_lastResult.bar)) return false;
+  }
 
   if (_lastResult && _lastResult.bar) {
     var optimistic = Object.assign({}, _lastResult, {
@@ -798,6 +839,9 @@ window.addEventListener('cartmax:cart-changed', function (e) {
 
 // ── Warmup ────────────────────────────────────────────────
 
+// Skipped when the AJAX cart store is active: CartDrawer._runAjaxPromo already
+// evaluates the cart on load, and a second call doubled every page view's
+// requests (and could apply gifts through this legacy path).
 fetchCart()
-  .then(function (cart) { return runEvaluate(cart); })
+  .then(function (cart) { if (!ajaxStoreActive()) return runEvaluate(cart); })
   .catch(function () {});
