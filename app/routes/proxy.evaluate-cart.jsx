@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { EvaluateCartRequestSchema } from "../lib/schemas.js";
-import { checkRateLimit } from "../lib/rate-limit.server.js";
+import { checkProxyRateLimit, proxyClientKey } from "../lib/rate-limit.server.js";
 import { loadConfig, normalizeThemeId } from "../lib/config.server.js";
 import { buildUpsellsPayload } from "../lib/upsells.server.js";
 import { loadStorefrontToken } from "../lib/storefront-token.server.js";
@@ -69,9 +69,19 @@ export const action = async ({ request }) => {
     return Response.json({ error: "Missing shop or theme_id" }, { status: 400 });
   }
 
-  const rateResult = checkRateLimit(shopId);
+  // Per shopper (cart token, else IP) with a store-wide ceiling. A single
+  // per-shop bucket capped the WHOLE store at 120/min and starved the bar on
+  // busy stores (Just Herbs, Dec 2026).
+  const rateResult = checkProxyRateLimit(
+    "eval",
+    shopId,
+    proxyClientKey(request, body && body.cart && body.cart.token),
+  );
   if (!rateResult.allowed) {
-    return Response.json({ error: "Rate limit exceeded" }, { status: 429 });
+    return Response.json(
+      { error: "Rate limit exceeded", retry_after: rateResult.retryAfter },
+      { status: 429, headers: { "Retry-After": String(rateResult.retryAfter || 1) } },
+    );
   }
 
   const parsed = EvaluateCartRequestSchema.safeParse({

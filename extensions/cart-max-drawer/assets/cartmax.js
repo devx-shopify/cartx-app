@@ -1426,6 +1426,7 @@
       trigger_type: m2.trigger.type,
       label: m2.label,
       sub_label: m2.sub_label || null,
+      top_message: m2.top_message || null,
       icon_url: m2.icon_url || null,
       _source: m2.source || null
     };
@@ -1560,6 +1561,7 @@
         merged.push({
           ...group2[0],
           label: group2.map((e2) => e2.label).join("\n+ "),
+          top_message: (group2.find((e2) => e2.top_message) || {}).top_message || null,
           sources: group2.map((e2) => ({ id: e2.id, source: e2.source, promotion_id: e2.promotion_id, promotion_type: e2.promotion_type }))
         });
       }
@@ -2292,30 +2294,41 @@
   function hasConfig() {
     return !!_cachedConfig;
   }
+  function evalRetryDelay(res) {
+    var ra = Number(res.headers && res.headers.get && res.headers.get("Retry-After")) || 1;
+    return Math.min(ra, 2) * 600 + Math.floor(Math.random() * 400);
+  }
   async function callEvaluate(cart) {
     var ctx = getContext();
     if (!ctx.shopId || !ctx.themeId) return null;
-    var res = await fetch(PROXY_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        cart: {
-          items: cart.items || [],
-          total_price: cart.total_price || 0,
-          original_total_price: cart.original_total_price || 0,
-          total_discount: cart.total_discount || 0,
-          item_count: cart.item_count || 0,
-          currency: cart.currency || "",
-          cart_level_discount_applications: cart.cart_level_discount_applications || [],
-          discount_codes: cart.discount_codes || []
-        },
-        page: window.location.pathname,
-        customer: ctx.customerId ? { id: ctx.customerId, tags: ctx.customerTags } : { tags: ctx.customerTags },
-        shop_id: ctx.shopId,
-        theme_id: String(ctx.themeId),
-        money_format: ctx.moneyFormat
-      })
+    var payload = JSON.stringify({
+      cart: {
+        token: cart.token || "",
+        items: cart.items || [],
+        total_price: cart.total_price || 0,
+        original_total_price: cart.original_total_price || 0,
+        total_discount: cart.total_discount || 0,
+        item_count: cart.item_count || 0,
+        currency: cart.currency || "",
+        cart_level_discount_applications: cart.cart_level_discount_applications || [],
+        discount_codes: cart.discount_codes || []
+      },
+      page: window.location.pathname,
+      customer: ctx.customerId ? { id: ctx.customerId, tags: ctx.customerTags } : { tags: ctx.customerTags },
+      shop_id: ctx.shopId,
+      theme_id: String(ctx.themeId),
+      money_format: ctx.moneyFormat
     });
+    var post = function() {
+      return fetch(PROXY_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: payload });
+    };
+    var res = await post();
+    if (res.status === 429 || res.status >= 500) {
+      await new Promise(function(r2) {
+        setTimeout(r2, evalRetryDelay(res));
+      });
+      res = await post();
+    }
     if (!res.ok) {
       console.error("[cartx] evaluate-cart failed:", res.status, await res.text());
       return null;
@@ -2614,9 +2627,13 @@
       if (tmpl) {
         var moneyFmt = _cachedConfig && _cachedConfig.money_format || "";
         var formatted = formatMoneyTemplate(moneyFmt, remaining);
-        topMessage = tmpl.replace(/\[\[\s*price\s*\]\]/gi, formatted);
+        topMessage = tmpl.replace(/\[\[\s*price\s*\]\]/gi, formatted).replace(/\[\[\s*qty\s*\]\]/gi, String(Math.max(0, Math.ceil(remaining))));
       } else {
-        topMessage = serverBar.top_message;
+        var serverNext = null;
+        (serverBar.tiers || []).forEach(function(t2) {
+          if (!serverNext && t2.state === "next") serverNext = t2;
+        });
+        topMessage = serverNext && serverNext.id === nextTier.id ? serverBar.top_message : null;
       }
     }
     return Object.assign({}, serverBar, {
@@ -2626,10 +2643,15 @@
     });
   }
   function findTopMessage(tierId) {
-    if (!_cachedConfig || !_cachedConfig.offers) return null;
-    for (var i2 = 0; i2 < _cachedConfig.offers.length; i2++) {
-      var o2 = _cachedConfig.offers[i2];
+    if (!_cachedConfig) return null;
+    var offers = _cachedConfig.offers || [];
+    for (var i2 = 0; i2 < offers.length; i2++) {
+      var o2 = offers[i2];
       if (o2.id === tierId && o2.bar && o2.bar.top_message) return o2.bar.top_message;
+    }
+    var ms = _cachedConfig.progress_bar && _cachedConfig.progress_bar.visual_milestones || [];
+    for (var j2 = 0; j2 < ms.length; j2++) {
+      if (ms[j2].id === tierId && ms[j2].top_message) return ms[j2].top_message;
     }
     return null;
   }
@@ -2706,7 +2728,15 @@
     for (var i2 = 0; i2 < items.length; i2++) itemCount += items[i2].quantity || 0;
     return Object.assign({}, cart, { items, item_count: itemCount });
   }
-  function dispatchLocalBar(cart) {
+  function barIsQuantityOnly(bar) {
+    var tiers = bar && bar.tiers || [];
+    if (!tiers.length) return false;
+    for (var i2 = 0; i2 < tiers.length; i2++) {
+      if (tiers[i2].trigger_type !== "quantity") return false;
+    }
+    return true;
+  }
+  function dispatchLocalBar(cart, opts) {
     if (!cart || !hasConfig()) return false;
     var ctx = getContext();
     var localResult = localEvaluate(_cachedConfig, cart, {
@@ -2714,6 +2744,10 @@
       tags: ctx.customerTags
     });
     if (!localResult) return false;
+    if (opts && opts.quantityOnly) {
+      if (!barIsQuantityOnly(localResult.bar)) return false;
+      if (_lastResult && _lastResult.bar && !barIsQuantityOnly(_lastResult.bar)) return false;
+    }
     if (_lastResult && _lastResult.bar) {
       var optimistic = Object.assign({}, _lastResult, {
         ribbon_message: localResult.ribbon_message
@@ -2846,7 +2880,7 @@
     runEvaluate(e2.detail && e2.detail.cart);
   });
   fetchCart().then(function(cart) {
-    return runEvaluate(cart);
+    if (!ajaxStoreActive()) return runEvaluate(cart);
   }).catch(function() {
   });
 
@@ -4131,6 +4165,7 @@
       this._pendingUpsellAdds = {};
       this._recsFetched = {};
       this._cartReadSeq = 0;
+      this._promoSeq = 0;
       this._activeOps = /* @__PURE__ */ new Set();
       this._upsells = { card_layout: "horizontal", card_size: "medium", heading: "", btn_text: "ADD TO CART", show_compare_price: true, show_discount: false, btn_position: "below" };
       this._announcement = { text: "", type: "static" };
@@ -4173,6 +4208,7 @@
         if (!this.state.styled) this.setState({ styled: true });
       }, 5e3);
       this._onCartChanged = (e2) => {
+        if (e2.detail && e2.detail.cart && e2.detail.cart.item_count > this._lastKnownItemCount) this._openedForAdd = 0;
         if (this._graphqlCart) return;
         if (this._ajaxStore) {
           if (e2.detail && e2.detail.cart) {
@@ -4201,6 +4237,18 @@
           this.loadCart();
           if (this._behavior.auto_open_on_add) this.openDrawer();
         }
+      };
+      this._openedForAdd = 0;
+      this._onAddStart = () => {
+        if (!this._behavior.auto_open_on_add) return;
+        if (this.state.visible && this.state.open) return;
+        this._openedForAdd = Date.now();
+        this.openDrawer();
+      };
+      this._onAddFailed = () => {
+        var opened = this._openedForAdd;
+        this._openedForAdd = 0;
+        if (opened && Date.now() - opened < 15e3 && this.state.open) this.close();
       };
       this._onEvalResult = (e2) => {
         if (e2.detail) {
@@ -4275,6 +4323,8 @@
         this.setState({ unavailableGifts: variants });
       };
       window.addEventListener("cartmax:cart-changed", this._onCartChanged);
+      window.addEventListener("cartmax:add-start", this._onAddStart);
+      window.addEventListener("cartmax:add-failed", this._onAddFailed);
       window.addEventListener("cartmax:eval-result", this._onEvalResult);
       window.addEventListener("cartmax:internal-reload", this._onInternalReload);
       window.addEventListener("cartmax:optimistic-update", this._onOptimisticUpdate);
@@ -4484,6 +4534,8 @@
       if (this._openRevealTimer) clearTimeout(this._openRevealTimer);
       if (this._gqlPromoTimer) clearTimeout(this._gqlPromoTimer);
       window.removeEventListener("cartmax:cart-changed", this._onCartChanged);
+      window.removeEventListener("cartmax:add-start", this._onAddStart);
+      window.removeEventListener("cartmax:add-failed", this._onAddFailed);
       window.removeEventListener("cartmax:eval-result", this._onEvalResult);
       window.removeEventListener("cartmax:internal-reload", this._onInternalReload);
       window.removeEventListener("cartmax:optimistic-update", this._onOptimisticUpdate);
@@ -5089,9 +5141,9 @@
       var sig = this._cartSignature(cart);
       if (sig === this._lastPromoSig) return;
       this._lastPromoSig = sig;
-      if (!window.__cartxDisableLocalBar && !this._hasUnpricedLines(cart) && !cartHasDiscounts(cart)) {
+      if (!window.__cartxDisableLocalBar && !this._hasUnpricedLines(cart)) {
         try {
-          dispatchLocalBar(cart);
+          dispatchLocalBar(cart, cartHasDiscounts(cart) ? { quantityOnly: true } : void 0);
         } catch (_2) {
         }
       }
@@ -5156,9 +5208,19 @@
       var cart = getOptimisticCart2();
       if (!cart) return;
       if (this._hasUnpricedLines(cart)) return;
+      var seq = ++this._promoSeq;
       try {
         var result = await callEvaluate(cart);
-        if (!result) return;
+        if (seq !== this._promoSeq) return;
+        if (!result) {
+          if (!window.__cartxDisableLocalBar) {
+            try {
+              dispatchLocalBar(getOptimisticCart2() || cart, cartHasDiscounts(cart) ? { quantityOnly: true } : void 0);
+            } catch (_2) {
+            }
+          }
+          return;
+        }
         window.dispatchEvent(new CustomEvent("cartmax:eval-result", {
           detail: Object.assign({}, result, { _server: true })
         }));

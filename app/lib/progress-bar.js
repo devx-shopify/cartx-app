@@ -21,6 +21,7 @@ function milestoneEntry(m) {
     trigger_type: m.trigger.type,
     label: m.label,
     sub_label: m.sub_label || null,
+    top_message: m.top_message || null,
     icon_url: m.icon_url || null,
     _source: m.source || null,
   }
@@ -185,6 +186,7 @@ function mergeCollisions(entries) {
       merged.push({
         ...group[0],
         label: group.map((e) => e.label).join('\n+ '),
+        top_message: (group.find((e) => e.top_message) || {}).top_message || null,
         sources: group.map((e) => ({ id: e.id, source: e.source, promotion_id: e.promotion_id, promotion_type: e.promotion_type })),
       })
     }

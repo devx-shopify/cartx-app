@@ -146,6 +146,7 @@ export const action = async ({ request }) => {
       trigger: { type: body.trigger_type, threshold: Number(body.threshold) },
       label: body.label,
       sub_label: body.sub_label || undefined,
+      top_message: (body.top_message || "").trim() || undefined,
       icon_url: body.icon_url || undefined,
       page_handles: pageHandles,
       page_targets: body.page_targets,
@@ -171,6 +172,7 @@ export const action = async ({ request }) => {
     if (milestone) {
       milestone.label = body.label;
       milestone.sub_label = body.sub_label || undefined;
+      milestone.top_message = (body.top_message || "").trim() || undefined;
       milestone.trigger = { type: body.trigger_type, threshold: Number(body.threshold) };
       milestone.page_handles = Array.isArray(body.page_handles)
         ? body.page_handles
@@ -374,6 +376,7 @@ function TierRow({
 function MilestoneFormFields({ initial, onSubmit, onCancel, submitting, submitLabel }) {
   const [label, setLabel] = useState(initial?.label ?? "");
   const [subLabel, setSubLabel] = useState(initial?.sub_label ?? "");
+  const [topMessage, setTopMessage] = useState(initial?.top_message ?? "");
   const [triggerType, setTriggerType] = useState(initial?.trigger?.type ?? "price");
   const [threshold, setThreshold] = useState(String(initial?.trigger?.threshold ?? ""));
   const [pageHandles, setPageHandles] = useState(initial?.page_handles?.length ? initial.page_handles : ["/"]);
@@ -429,6 +432,7 @@ function MilestoneFormFields({ initial, onSubmit, onCancel, submitting, submitLa
     onSubmit({
       label,
       sub_label: subLabel,
+      top_message: topMessage,
       trigger_type: triggerType,
       threshold,
       page_handles: pageHandles,
@@ -445,6 +449,13 @@ function MilestoneFormFields({ initial, onSubmit, onCancel, submitting, submitLa
           <s-text-field label="Label" value={label} onInput={(e) => setLabel(e.target.value)} placeholder="Free Shipping" />
           <s-text-field label="Sub label" value={subLabel} onInput={(e) => setSubLabel(e.target.value)} />
         </div>
+        <s-text-field
+          label="Top message"
+          value={topMessage}
+          onInput={(e) => setTopMessage(e.target.value)}
+          placeholder={triggerType === "quantity" ? "Add [[ qty ]] more to get Buy 1 Get 1" : "Add [[ price ]] more to unlock free shipping"}
+          details="Shown above the bar while this is the next goal. [[ qty ]] = items still needed, [[ price ]] = amount still needed. Leave empty for no message."
+        />
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
           <s-select label="Trigger type" value={triggerType} onChange={(e) => setTriggerType(e.target.value)}>
             <s-option value="price">Price</s-option>

@@ -278,6 +278,7 @@ export default class CartDrawer extends Component {
     // can resolve after it; we drop any read older than the latest authoritative
     // update so the count bubble never flickers back to a stale value.
     this._cartReadSeq = 0;
+    this._promoSeq = 0;
     // In-flight cart mutation promises (variant switch, etc.). Checkout awaits
     // these so it never navigates with a pre-mutation cart (old variant).
     this._activeOps = new Set();
@@ -350,6 +351,9 @@ export default class CartDrawer extends Component {
     }, 5000);
 
     this._onCartChanged = (e) => {
+      // A cart refresh landed — the add (if any) went through; don't let a
+      // later add-failed for another request close the drawer.
+      if (e.detail && e.detail.cart && e.detail.cart.item_count > this._lastKnownItemCount) this._openedForAdd = 0;
       // GraphQL path owns cart state; ignore AJAX-pipeline cart updates so the
       // two don't fight over state.cart (the half-wired "item flashes" glitch).
       if (this._graphqlCart) return;
@@ -386,6 +390,23 @@ export default class CartDrawer extends Component {
         this.loadCart();
         if (this._behavior.auto_open_on_add) this.openDrawer();
       }
+    };
+
+    // Theme add-to-cart started (signalled by the app embed's fetch/XHR patch):
+    // open now rather than ~1s later when /cart/add + /cart.js come back. The
+    // line itself appears when the cart refresh lands. If the add is rejected
+    // (out of stock etc.) and nothing else changed, close again.
+    this._openedForAdd = 0;
+    this._onAddStart = () => {
+      if (!this._behavior.auto_open_on_add) return;
+      if (this.state.visible && this.state.open) return;
+      this._openedForAdd = Date.now();
+      this.openDrawer();
+    };
+    this._onAddFailed = () => {
+      var opened = this._openedForAdd;
+      this._openedForAdd = 0;
+      if (opened && Date.now() - opened < 15000 && this.state.open) this.close();
     };
 
     this._onEvalResult = (e) => {
@@ -489,6 +510,8 @@ export default class CartDrawer extends Component {
     };
 
     window.addEventListener('cartmax:cart-changed', this._onCartChanged);
+    window.addEventListener('cartmax:add-start', this._onAddStart);
+    window.addEventListener('cartmax:add-failed', this._onAddFailed);
     window.addEventListener('cartmax:eval-result', this._onEvalResult);
     window.addEventListener('cartmax:internal-reload', this._onInternalReload);
     window.addEventListener('cartmax:optimistic-update', this._onOptimisticUpdate);
@@ -770,6 +793,8 @@ export default class CartDrawer extends Component {
     if (this._openRevealTimer) clearTimeout(this._openRevealTimer);
     if (this._gqlPromoTimer) clearTimeout(this._gqlPromoTimer);
     window.removeEventListener('cartmax:cart-changed', this._onCartChanged);
+    window.removeEventListener('cartmax:add-start', this._onAddStart);
+    window.removeEventListener('cartmax:add-failed', this._onAddFailed);
     window.removeEventListener('cartmax:eval-result', this._onEvalResult);
     window.removeEventListener('cartmax:internal-reload', this._onInternalReload);
     window.removeEventListener('cartmax:optimistic-update', this._onOptimisticUpdate);
@@ -1448,10 +1473,13 @@ export default class CartDrawer extends Component {
     //      computed server-side and a client `price × qty` estimate is known to
     //      be wrong for them (see the note on cartHasDiscounts). These carts
     //      keep the old behaviour: one correct state, slightly later.
-    if (!window.__cartxDisableLocalBar
-      && !this._hasUnpricedLines(cart)
-      && !cartHasDiscounts(cart)) {
-      try { dispatchLocalBar(cart); } catch (_) { /* never block the server path */ }
+    //      Exception: a bar whose tiers all count ITEMS is exact locally even
+    //      with discounts (item counts don't depend on money), so it still
+    //      paints instantly — buy-X-get-Y pages no longer wait on the server.
+    if (!window.__cartxDisableLocalBar && !this._hasUnpricedLines(cart)) {
+      try {
+        dispatchLocalBar(cart, cartHasDiscounts(cart) ? { quantityOnly: true } : undefined);
+      } catch (_) { /* never block the server path */ }
     }
     if (this._ajaxPromoTimer) clearTimeout(this._ajaxPromoTimer);
     this._ajaxPromoTimer = setTimeout(() => this._runAjaxPromo(), 250);
@@ -1529,9 +1557,21 @@ export default class CartDrawer extends Component {
     // The sync reconciles within one /cart/add.js round-trip and the signature
     // change (':u' above) re-triggers this with real money.
     if (this._hasUnpricedLines(cart)) return;
+    // Sequence guard: a slow reply for an older cart must never overwrite the
+    // bar for a newer one (rapid adds land replies out of order).
+    var seq = ++this._promoSeq;
     try {
       var result = await callEvaluate(cart);
-      if (!result) return;
+      if (seq !== this._promoSeq) return;
+      if (!result) {
+        // Server unavailable even after the retry (rate limit / outage):
+        // repaint locally so the bar at least reflects the CURRENT cart
+        // instead of freezing on an older one.
+        if (!window.__cartxDisableLocalBar) {
+          try { dispatchLocalBar(ajaxGetCart() || cart, cartHasDiscounts(cart) ? { quantityOnly: true } : undefined); } catch (_) { /* noop */ }
+        }
+        return;
+      }
       // Server drives the bar/ribbon/coupons only — gifts are reconciled locally
       // in _reconcileLocalGifts, so we don't apply to_add/to_remove here.
       window.dispatchEvent(new CustomEvent('cartmax:eval-result', {
