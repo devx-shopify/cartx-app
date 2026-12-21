@@ -124,12 +124,63 @@
       return String(m).toUpperCase();
     }
 
-    // Theme add-to-cart STARTED: lets the drawer open immediately instead of
-    // waiting ~1s for /cart/add + /cart.js to come back. `cartmax:add-failed`
-    // follows when the add is rejected (e.g. out of stock) so the drawer can
-    // close again.
-    function signalAdd(name, url) {
-      try { window.dispatchEvent(new CustomEvent(name, { detail: { url: url } })); } catch(e) {}
+    // Theme add-to-cart STARTED: lets the drawer show the add immediately
+    // instead of waiting ~1s for /cart/add + /cart.js to come back. `items`
+    // ([{ id, quantity, properties }], read from the request body) is what the
+    // drawer shows; without it the drawer waits for the real cart.
+    // `cartmax:add-failed` follows when the add is rejected (e.g. out of
+    // stock) so the drawer can drop the pending line and close again.
+    function signalAdd(name, url, items) {
+      try { window.dispatchEvent(new CustomEvent(name, { detail: { url: url, items: items || null } })); } catch(e) {}
+    }
+
+    // Read the variant(s) being added from a /cart/add body: FormData (product
+    // forms), URLSearchParams / urlencoded string, or JSON ({ id, quantity } or
+    // { items: [...] }). Anything else (a Request body, a Blob) returns null —
+    // never throws, never consumes the body.
+    function addItemsFromBody(body) {
+      try {
+        if (!body) return null;
+        var items = [];
+        var push = function(id, qty, props, productId) {
+          var v = parseInt(id, 10);
+          var pid = parseInt(productId, 10);
+          if (v > 0) items.push({ id: v, quantity: Math.max(1, parseInt(qty, 10) || 1), properties: props || {}, product_id: pid > 0 ? pid : null });
+        };
+        var fromParams = function(p) {
+          if (p.get('id')) {
+            var props = {};
+            p.forEach(function(val, key) {
+              var m = /^properties\[(.+)\]$/.exec(key);
+              if (m && typeof val === 'string' && val !== '') props[m[1]] = val;
+            });
+            // Dawn-style product forms also send `product-id`, which lets the
+            // drawer count the line toward collection-scoped milestones.
+            push(p.get('id'), p.get('quantity'), props, p.get('product-id'));
+            return;
+          }
+          for (var i = 0; i < 50; i++) {
+            var vid = p.get('items[' + i + '][id]');
+            if (!vid) break;
+            push(vid, p.get('items[' + i + '][quantity]'));
+          }
+        };
+        if (typeof FormData !== 'undefined' && body instanceof FormData) fromParams(body);
+        else if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) fromParams(body);
+        else if (typeof body === 'string') {
+          var s = body.trim();
+          if (s.charAt(0) === '{') {
+            var j = JSON.parse(s);
+            var list = (j && j.items) || (j && j.id ? [j] : []);
+            for (var k = 0; k < list.length; k++) push(list[k].id || list[k].variant_id, list[k].quantity, list[k].properties, list[k].product_id);
+          } else {
+            fromParams(new URLSearchParams(s));
+          }
+        }
+        return items.length ? items : null;
+      } catch (e) {
+        return null;
+      }
     }
 
     function extractUrl(input) {
@@ -210,7 +261,7 @@
         : isCartxOwnRequest(arguments[0], arguments[1]);
       if (!mine && isCartEndpoint(url)) {
         var isAdd = isAddEndpoint(url) && requestMethod(arguments[0], arguments[1]) === 'POST';
-        if (isAdd) signalAdd('cartmax:add-start', url);
+        if (isAdd) signalAdd('cartmax:add-start', url, addItemsFromBody(arguments[1] && arguments[1].body));
         ret.then(function(res) {
           if (isAdd && res && !res.ok) signalAdd('cartmax:add-failed', url);
           refreshCart(url);
@@ -237,7 +288,7 @@
       var xhrMine = window.__cartxLegacyInternalGuard ? window.__cartmaxInternal : false;
       if (xhr._cartmaxUrl && isCartEndpoint(xhr._cartmaxUrl) && !xhrMine) {
         var xhrAdd = isAddEndpoint(xhr._cartmaxUrl) && xhr._cartmaxMethod === 'POST';
-        if (xhrAdd) signalAdd('cartmax:add-start', xhr._cartmaxUrl);
+        if (xhrAdd) signalAdd('cartmax:add-start', xhr._cartmaxUrl, addItemsFromBody(arguments[0]));
         xhr.addEventListener('load', function() {
           if (xhrAdd && (xhr.status < 200 || xhr.status >= 300)) signalAdd('cartmax:add-failed', xhr._cartmaxUrl);
           refreshCart(xhr._cartmaxUrl);
