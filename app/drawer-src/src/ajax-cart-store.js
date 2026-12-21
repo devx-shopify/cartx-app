@@ -20,6 +20,7 @@
 // NOT wired into the live drawer yet (built behind the `ajax_cart_store` flag).
 // =============================================================
 
+import { getCachedVariant } from './variant-lookup';
 import { internalFetch, fetchCart, cartUpdateAll } from './helpers';
 import {
   getCartDifference, addItemToLocalCart, createOptimisticItem, setLineQuantity,
@@ -69,7 +70,10 @@ export function getState() { return _state; }
 // any theme add still in flight (see showExternalAdd).
 export function getOptimisticCart() {
   var base = _state.localCart || _state.serverCart;
-  return _external ? overlayPendingAdds(base, _external.items) : base;
+  // On a cart that already carries discounts (B1G1, % off, codes) a local
+  // price × qty is often wrong (e.g. the 2nd unit is free), so the new line
+  // shows at once but the total waits for the server — as the stepper does.
+  return _external ? overlayPendingAdds(base, _external.items, { keepMoney: cartHasDiscounts(base) }) : base;
 }
 
 // The cart without the in-flight theme add — what promotions/gifts act on.
@@ -91,10 +95,7 @@ export function showExternalAdd(items) {
   var valid = (items || []).filter(function (it) { return it && Number(it.id) > 0; });
   if (!valid.length) return false;
   var base = _state.serverCart || _state.localCart;
-  var pending = valid.map(function (it) {
-    var meta = Number(it.product_id) > 0 ? { product_id: Number(it.product_id) } : {};
-    return createOptimisticItem(it.id, Math.max(1, Number(it.quantity) || 1), it.properties || {}, meta);
-  });
+  var pending = valid.map(function (it) { return externalLine(it, getCachedVariant(it.id)); });
   if (_external) {
     clearTimeout(_external.timer);
     _external.items = _external.items.concat(pending);
@@ -105,6 +106,40 @@ export function showExternalAdd(items) {
   notify();
   return true;
 }
+
+// A theme-add line for display. With `meta` (variant lookup) it is a real,
+// priced line; without, an unpriced placeholder. `_cartx_external` marks it as
+// not yet on the server, so nothing evaluates or acts on it.
+function externalLine(it, meta) {
+  var m = meta ? Object.assign({}, meta) : {};
+  // Like a real /cart.js line, original price = price (compare-at is shown via
+  // the drawer's compare-at cache). Otherwise MRP would read as a discount and
+  // the cart would look discounted, which skips the instant local bar.
+  delete m.compare_at;
+  if (Number(it.product_id) > 0) m.product_id = Number(it.product_id);
+  var line = createOptimisticItem(it.id, Math.max(1, Number(it.quantity) || 1), it.properties || {}, m);
+  if (m.options_with_values) line.options_with_values = m.options_with_values;
+  line._cartx_external = true;
+  return line;
+}
+
+// Variant data arrived for placeholders still showing: swap them for priced
+// lines (same quantity/properties). No-op once the add has been reconciled.
+export function priceExternalAdd(metasById) {
+  if (!_external || !metasById) return false;
+  var changed = false;
+  _external.items = _external.items.map(function (line) {
+    if (!line._cartx_unpriced) return line;
+    var meta = metasById[String(line.variant_id)];
+    if (!meta) return line;
+    changed = true;
+    return externalLine({ id: line.variant_id, quantity: line.quantity, properties: line.properties, product_id: line.product_id }, meta);
+  });
+  if (changed) notify();
+  return changed;
+}
+
+export function hasExternalAdd() { return !!_external; }
 
 export function clearExternalAdd() {
   if (!_external) return;

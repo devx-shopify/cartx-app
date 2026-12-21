@@ -829,6 +829,7 @@ export function promoCartSignature(cart) {
     return it.variant_id + ':' + (it.quantity || 0) + ':'
       + (it.properties ? (it.properties._offer_id || '') : '')
       + (it._cartx_unpriced ? ':u' : '')
+      + (it._cartx_external ? ':x' : '')
       + '$' + (Number(fin) || 0);
   }).sort().join('|');
   var codes = ((cart && cart.discount_codes) || [])
