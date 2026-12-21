@@ -1028,9 +1028,15 @@
       _lottieCallbacks.push(callback);
       return;
     }
+    var host = document.querySelector("script[data-lottie-player]");
+    var playerUrl = host && host.getAttribute("data-lottie-player");
+    if (!playerUrl) {
+      callback();
+      return;
+    }
     _lottieLoading = true;
     var script = document.createElement("script");
-    script.src = "https://unpkg.com/@dotlottie/player-component@2.7.12/dist/dotlottie-player.mjs";
+    script.src = playerUrl;
     script.type = "module";
     script.onload = function() {
       _lottieLoaded = true;

@@ -9,6 +9,7 @@
     "preact": "^10.25.0"
   },
   "devDependencies": {
+    "@dotlottie/player-component": "2.7.12",
     "esbuild": "^0.24.0"
   }
 }

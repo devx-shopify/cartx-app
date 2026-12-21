@@ -356,7 +356,7 @@
 </script>
 
 {{ 'cartmax.css' | asset_url | stylesheet_tag }}
-<script src="{{ 'cartmax.js' | asset_url }}" defer></script>
+<script src="{{ 'cartmax.js' | asset_url }}" data-lottie-player="{{ 'cartx-lottie-player.js' | asset_url }}" defer></script>
 <!-- cache-bust: v2 -->
 {%- endunless -%}
 
