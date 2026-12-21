@@ -7,9 +7,13 @@ import { isGraphqlCartEnabled, isStorefrontReady, fetchProductAvailability, fetc
 import { pickRecommendations, selectUpsells } from '../../lib/upsell-recs.js';
 import { adjustedTotal, adjustedQty } from '../../lib/upsell-rank.js';
 import { initStore as gqlInitStore, subscribe as gqlSubscribe, getOptimisticCart as gqlGetCart, changeQuantity as gqlChangeQuantity, removeLine as gqlRemoveLine, addLine as gqlAddLine, applyDiscountCode as gqlApplyCoupon, removeDiscountCode as gqlRemoveCoupon, whenSettled as gqlWhenSettled } from './cart-store';
-import { isAjaxCartStoreEnabled, subscribe as ajaxSubscribe, getOptimisticCart as ajaxGetCart, init as ajaxInit, reconcileFromServer as ajaxReconcile, addLine as ajaxAddLine, changeQuantity as ajaxChangeQty, removeLine as ajaxRemoveLine, whenSettled as ajaxWhenSettled, getState as ajaxGetState, onAddRejected as ajaxOnAddRejected, cartHasDiscounts, getBaseCart as ajaxGetBaseCart, showExternalAdd as ajaxShowExternalAdd, clearExternalAdd as ajaxClearExternalAdd } from './ajax-cart-store';
+import { isAjaxCartStoreEnabled, subscribe as ajaxSubscribe, getOptimisticCart as ajaxGetCart, init as ajaxInit, reconcileFromServer as ajaxReconcile, addLine as ajaxAddLine, changeQuantity as ajaxChangeQty, removeLine as ajaxRemoveLine, whenSettled as ajaxWhenSettled, getState as ajaxGetState, onAddRejected as ajaxOnAddRejected, cartHasDiscounts, getBaseCart as ajaxGetBaseCart, showExternalAdd as ajaxShowExternalAdd, clearExternalAdd as ajaxClearExternalAdd, priceExternalAdd as ajaxPriceExternalAdd, hasExternalAdd as ajaxHasExternalAdd } from './ajax-cart-store';
 import { sectionShownOnPage } from '../../lib/page-target.js';
 import { tracker } from './tracker';
+import { seedFromCart, getCachedVariant, lookupVariants } from './variant-lookup';
+
+// How long a theme add waits for variant data before opening the drawer anyway.
+var ADD_LOOKUP_WAIT_MS = 600;
 import { ANALYTICS_EVENTS } from './analytics-events';
 
 // ── Timing constants ────────────────────────────────────────
@@ -402,14 +406,39 @@ export default class CartDrawer extends Component {
     // The drawer then opens on the real cart, as before. If the add is rejected
     // (out of stock etc.), the pending line goes and the drawer closes again.
     this._openedForAdd = 0;
+    this._addStartSeq = 0;
     this._onAddStart = (e) => {
       var items = e && e.detail && e.detail.items;
       if (!this._ajaxStore || !items || !items.length) return;
+      // Variants already in the cart are priced from it with no request.
+      seedFromCart(ajaxGetBaseCart());
       if (!ajaxShowExternalAdd(items)) return;
-      if (!this._behavior.auto_open_on_add) return;
-      if (this.state.visible && this.state.open) return;
-      this._openedForAdd = Date.now();
-      this.openDrawer();
+      var ids = items.map(function (it) { return it.id; });
+      var missing = ids.filter(function (id) { return !getCachedVariant(id); });
+      var addSeq = ++this._addStartSeq;
+      var open = () => {
+        if (addSeq !== this._addStartSeq || !ajaxHasExternalAdd()) return;
+        if (!this._behavior.auto_open_on_add) return;
+        if (this.state.visible && this.state.open) return;
+        this._openedForAdd = Date.now();
+        this.openDrawer();
+      };
+      if (!missing.length) { open(); return; }
+      // Open once the line can show its real title, image and price (~160ms
+      // via the store's Storefront API) instead of on a blank placeholder and
+      // a stale total. If the lookup is slow or fails, open anyway after
+      // ADD_LOOKUP_WAIT_MS with the placeholder; the real cart follows.
+      var opened = false;
+      var openOnce = () => { if (opened) return; opened = true; open(); };
+      var fallback = setTimeout(openOnce, ADD_LOOKUP_WAIT_MS);
+      lookupVariants(missing).then((metas) => {
+        Object.keys(metas).forEach((id) => {
+          if (metas[id].compare_at && !this._compareAtCache[id]) this._compareAtCache[id] = metas[id].compare_at;
+        });
+        if (ajaxHasExternalAdd()) ajaxPriceExternalAdd(metas);
+        clearTimeout(fallback);
+        openOnce();
+      });
     };
     this._onAddFailed = () => {
       if (this._ajaxStore) ajaxClearExternalAdd();
@@ -1575,6 +1604,10 @@ export default class CartDrawer extends Component {
     // The sync reconciles within one /cart/add.js round-trip and the signature
     // change (':u' above) re-triggers this with real money.
     if (this._hasUnpricedLines(cart)) return;
+    // A theme add still in flight isn't on the server yet; the local bar
+    // covers it and the reconciled cart (':x' drops out of the signature)
+    // re-triggers this a moment later.
+    if (ajaxHasExternalAdd()) return;
     // Sequence guard: a slow reply for an older cart must never overwrite the
     // bar for a newer one (rapid adds land replies out of order).
     var seq = ++this._promoSeq;
