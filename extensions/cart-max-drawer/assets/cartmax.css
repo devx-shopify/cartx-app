@@ -2946,10 +2946,13 @@ cart-notification-component [role="dialog"] {
 .cartmax-skel {
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--cartmax-border, #f0f0f0) 60%, transparent) 25%,
-    color-mix(in srgb, var(--cartmax-border, #f0f0f0) 100%, transparent) 37%,
-    color-mix(in srgb, var(--cartmax-border, #f0f0f0) 60%, transparent) 63%
+    color-mix(in srgb, currentColor 8%, transparent) 25%,
+    color-mix(in srgb, currentColor 14%, transparent) 37%,
+    color-mix(in srgb, currentColor 8%, transparent) 63%
   );
+  /* Derived from the text colour, not --cartmax-border: on themes with a
+     near-white border (Just Herbs) the old fill read as an empty gap. */
+  background-color: #ececec;
   background-size: 400% 100%;
   border-radius: calc(var(--cartmax-radius, 6px) * 0.75);
   animation: cartmax-skel-shimmer 1.4s ease-in-out infinite;

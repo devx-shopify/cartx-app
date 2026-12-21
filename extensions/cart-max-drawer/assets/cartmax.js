@@ -932,7 +932,7 @@
     var items = cart && cart.items || [];
     var lines = items.map(function(it) {
       var fin = it.final_line_price != null ? it.final_line_price : it.line_price;
-      return it.variant_id + ":" + (it.quantity || 0) + ":" + (it.properties ? it.properties._offer_id || "" : "") + (it._cartx_unpriced ? ":u" : "") + "$" + (Number(fin) || 0);
+      return it.variant_id + ":" + (it.quantity || 0) + ":" + (it.properties ? it.properties._offer_id || "" : "") + (it._cartx_unpriced ? ":u" : "") + (it._cartx_external ? ":x" : "") + "$" + (Number(fin) || 0);
     }).sort().join("|");
     var codes = (cart && cart.discount_codes || []).filter(function(d2) {
       return d2.applicable;
@@ -3212,11 +3212,15 @@
     if (!add.length && !remove.length) return null;
     return l2.slice();
   }
-  function overlayPendingAdds(base, pending) {
+  function overlayPendingAdds(base, pending, opts) {
+    var keepMoney = !!(opts && opts.keepMoney);
     if (!base || !pending || !pending.length) return base;
     var items = (base.items || []).slice();
+    var addTotal = 0, addOrig = 0;
     for (var p2 = 0; p2 < pending.length; p2++) {
       var add = pending[p2];
+      var qty = add.quantity || 1;
+      var priced = !add._cartx_unpriced && !keepMoney;
       var sig = lineSignature(add);
       var idx = -1;
       for (var i2 = 0; i2 < items.length; i2++) {
@@ -3225,12 +3229,37 @@
           break;
         }
       }
-      if (idx === -1) items.unshift(add);
-      else items[idx] = Object.assign({}, items[idx], { quantity: (items[idx].quantity || 0) + (add.quantity || 1) });
+      if (idx === -1) {
+        items.unshift(add);
+        if (priced) {
+          addTotal += add.final_line_price || 0;
+          addOrig += add.original_line_price || add.line_price || 0;
+        }
+      } else {
+        var cur = items[idx];
+        var patch = { quantity: (cur.quantity || 0) + qty, _cartx_external: true };
+        if (priced) {
+          var unit = cur.final_price != null ? cur.final_price : add.final_price || 0;
+          var unitOrig = cur.original_price != null ? cur.original_price : add.original_price || unit;
+          patch.final_line_price = (cur.final_line_price || 0) + unit * qty;
+          patch.line_price = (cur.line_price || 0) + unit * qty;
+          patch.original_line_price = (cur.original_line_price || 0) + unitOrig * qty;
+          addTotal += unit * qty;
+          addOrig += unitOrig * qty;
+        }
+        items[idx] = Object.assign({}, cur, patch);
+      }
     }
     var count = 0;
     for (var c2 = 0; c2 < items.length; c2++) count += items[c2].quantity || 0;
-    return Object.assign({}, base, { items, item_count: count });
+    var out = Object.assign({}, base, { items, item_count: count });
+    if (addTotal || addOrig) {
+      out.total_price = (base.total_price || 0) + addTotal;
+      out.items_subtotal_price = (base.items_subtotal_price != null ? base.items_subtotal_price : base.total_price || 0) + addTotal;
+      out.original_total_price = (base.original_total_price || base.total_price || 0) + addOrig;
+      out.total_discount = Math.max(0, out.original_total_price - out.total_price);
+    }
+    return out;
   }
 
   // src/cart-store.js
@@ -3472,6 +3501,136 @@
     setLocalCart(Object.assign({}, base, { discount_codes: codes }));
   }
 
+  // src/variant-lookup.js
+  var API_VERSION = "2026-01";
+  var _cache = {};
+  var _inflight = {};
+  function toCents2(amount) {
+    var n2 = parseFloat(amount);
+    return isFinite(n2) ? Math.round(n2 * 100) : null;
+  }
+  function numericId3(gid) {
+    var m2 = String(gid || "").match(/(\d+)$/);
+    return m2 ? m2[1] : null;
+  }
+  function metaFromNode(node) {
+    if (!node || !node.price || !node.product) return null;
+    var price = toCents2(node.price.amount);
+    if (price == null) return null;
+    var compare = node.compareAtPrice ? toCents2(node.compareAtPrice.amount) : null;
+    var variantTitle = node.title && node.title !== "Default Title" ? node.title : null;
+    var p2 = node.product;
+    var image = node.image && node.image.url || p2.featuredImage && p2.featuredImage.url || null;
+    return {
+      price,
+      compare_at: compare && compare > price ? compare : null,
+      title: variantTitle ? p2.title + " - " + variantTitle : p2.title,
+      product_title: p2.title,
+      variant_title: variantTitle,
+      image,
+      handle: p2.handle || "",
+      product_id: numericId3(p2.id) ? Number(numericId3(p2.id)) : null,
+      // Same shape as /cart.js so the line shows "Color: Nazakat" at once.
+      options_with_values: variantTitle && Array.isArray(node.selectedOptions) ? node.selectedOptions.map(function(o2) {
+        return { name: o2.name, value: o2.value };
+      }) : null
+    };
+  }
+  function metaFromCartLine(it) {
+    if (!it || it._cartx_unpriced || it.price == null) return null;
+    return {
+      price: it.price,
+      compare_at: it.original_price && it.original_price > it.price ? it.original_price : null,
+      title: it.title || it.product_title || "",
+      product_title: it.product_title || it.title || "",
+      variant_title: it.variant_title && it.variant_title !== "Default Title" ? it.variant_title : null,
+      image: it.image || it.featured_image && it.featured_image.url || null,
+      handle: it.handle || "",
+      product_id: it.product_id != null ? Number(it.product_id) : null,
+      options_with_values: it.options_with_values || null
+    };
+  }
+  function seedFromCart(cart) {
+    var items = cart && cart.items || [];
+    for (var i2 = 0; i2 < items.length; i2++) {
+      var it = items[i2];
+      if (it.properties && (it.properties._offer_id || it.properties._cartx_gift)) continue;
+      if (it.final_price === 0 && it.price > 0) continue;
+      var meta = metaFromCartLine(it);
+      if (meta && it.variant_id) _cache[String(it.variant_id)] = meta;
+    }
+  }
+  function getCachedVariant(id) {
+    return _cache[String(id)] || null;
+  }
+  function shopperCountry() {
+    try {
+      var c2 = window.Shopify && window.Shopify.country;
+      return typeof c2 === "string" && /^[A-Z]{2}$/.test(c2) ? c2 : null;
+    } catch (_2) {
+      return null;
+    }
+  }
+  var QUERY = "query CartxVariants($ids: [ID!]!) { nodes(ids: $ids) { ... on ProductVariant { id title price { amount } compareAtPrice { amount } image { url } selectedOptions { name value } product { id title handle featuredImage { url } } } } }";
+  var QUERY_CTX = "query CartxVariants($ids: [ID!]!, $country: CountryCode) @inContext(country: $country) { nodes(ids: $ids) { ... on ProductVariant { id title price { amount } compareAtPrice { amount } image { url } selectedOptions { name value } product { id title handle featuredImage { url } } } } }";
+  async function fetchVariants(ids) {
+    var country = shopperCountry();
+    var body = { query: country ? QUERY_CTX : QUERY, variables: { ids: ids.map(function(id2) {
+      return "gid://shopify/ProductVariant/" + id2;
+    }) } };
+    if (country) body.variables.country = country;
+    var res = await fetch("/api/" + API_VERSION + "/graphql.json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify(body),
+      credentials: "same-origin"
+    });
+    if (!res.ok) return {};
+    var json = await res.json();
+    var out = {};
+    var nodes = json && json.data && json.data.nodes || [];
+    for (var i2 = 0; i2 < nodes.length; i2++) {
+      var meta = metaFromNode(nodes[i2]);
+      var id = nodes[i2] && numericId3(nodes[i2].id);
+      if (meta && id) out[id] = meta;
+    }
+    return out;
+  }
+  function lookupVariants(ids) {
+    var want = [];
+    var waits = [];
+    (ids || []).forEach(function(raw) {
+      var id = String(raw);
+      if (!/^\d+$/.test(id) || _cache[id] || want.indexOf(id) !== -1) return;
+      if (_inflight[id]) {
+        waits.push(_inflight[id]);
+        return;
+      }
+      want.push(id);
+    });
+    if (want.length) {
+      var batch = fetchVariants(want).catch(function() {
+        return {};
+      });
+      want.forEach(function(id) {
+        _inflight[id] = batch.then(function(found) {
+          delete _inflight[id];
+          if (found[id]) _cache[id] = found[id];
+          return found[id] || null;
+        });
+        waits.push(_inflight[id]);
+      });
+    }
+    return Promise.all(waits).then(function() {
+      var out = {};
+      (ids || []).forEach(function(raw) {
+        var m2 = _cache[String(raw)];
+        if (m2) out[String(raw)] = m2;
+      });
+      return out;
+    });
+  }
+
   // src/ajax-cart-store.js
   var _state2 = {
     serverCart: null,
@@ -3512,7 +3671,7 @@
   }
   function getOptimisticCart2() {
     var base = _state2.localCart || _state2.serverCart;
-    return _external ? overlayPendingAdds(base, _external.items) : base;
+    return _external ? overlayPendingAdds(base, _external.items, { keepMoney: cartHasDiscounts(base) }) : base;
   }
   function getBaseCart() {
     return _state2.localCart || _state2.serverCart;
@@ -3526,8 +3685,7 @@
     if (!valid.length) return false;
     var base = _state2.serverCart || _state2.localCart;
     var pending = valid.map(function(it) {
-      var meta = Number(it.product_id) > 0 ? { product_id: Number(it.product_id) } : {};
-      return createOptimisticItem(it.id, Math.max(1, Number(it.quantity) || 1), it.properties || {}, meta);
+      return externalLine(it, getCachedVariant(it.id));
     });
     if (_external) {
       clearTimeout(_external.timer);
@@ -3538,6 +3696,31 @@
     _external.timer = setTimeout(clearExternalAdd, EXTERNAL_ADD_TIMEOUT_MS);
     notify2();
     return true;
+  }
+  function externalLine(it, meta) {
+    var m2 = meta ? Object.assign({}, meta) : {};
+    delete m2.compare_at;
+    if (Number(it.product_id) > 0) m2.product_id = Number(it.product_id);
+    var line = createOptimisticItem(it.id, Math.max(1, Number(it.quantity) || 1), it.properties || {}, m2);
+    if (m2.options_with_values) line.options_with_values = m2.options_with_values;
+    line._cartx_external = true;
+    return line;
+  }
+  function priceExternalAdd(metasById) {
+    if (!_external || !metasById) return false;
+    var changed = false;
+    _external.items = _external.items.map(function(line) {
+      if (!line._cartx_unpriced) return line;
+      var meta = metasById[String(line.variant_id)];
+      if (!meta) return line;
+      changed = true;
+      return externalLine({ id: line.variant_id, quantity: line.quantity, properties: line.properties, product_id: line.product_id }, meta);
+    });
+    if (changed) notify2();
+    return changed;
+  }
+  function hasExternalAdd() {
+    return !!_external;
   }
   function clearExternalAdd() {
     if (!_external) return;
@@ -4027,6 +4210,7 @@
   };
 
   // src/CartDrawer.jsx
+  var ADD_LOOKUP_WAIT_MS = 600;
   var CLOSE_DELAY = 250;
   var DEBOUNCE_DELAY = 300;
   var TOMBSTONE_HOLD_MS = 280;
@@ -4301,14 +4485,45 @@
         }
       };
       this._openedForAdd = 0;
+      this._addStartSeq = 0;
       this._onAddStart = (e2) => {
         var items = e2 && e2.detail && e2.detail.items;
         if (!this._ajaxStore || !items || !items.length) return;
+        seedFromCart(getBaseCart());
         if (!showExternalAdd(items)) return;
-        if (!this._behavior.auto_open_on_add) return;
-        if (this.state.visible && this.state.open) return;
-        this._openedForAdd = Date.now();
-        this.openDrawer();
+        var ids = items.map(function(it) {
+          return it.id;
+        });
+        var missing = ids.filter(function(id) {
+          return !getCachedVariant(id);
+        });
+        var addSeq = ++this._addStartSeq;
+        var open = () => {
+          if (addSeq !== this._addStartSeq || !hasExternalAdd()) return;
+          if (!this._behavior.auto_open_on_add) return;
+          if (this.state.visible && this.state.open) return;
+          this._openedForAdd = Date.now();
+          this.openDrawer();
+        };
+        if (!missing.length) {
+          open();
+          return;
+        }
+        var opened = false;
+        var openOnce = () => {
+          if (opened) return;
+          opened = true;
+          open();
+        };
+        var fallback = setTimeout(openOnce, ADD_LOOKUP_WAIT_MS);
+        lookupVariants(missing).then((metas) => {
+          Object.keys(metas).forEach((id) => {
+            if (metas[id].compare_at && !this._compareAtCache[id]) this._compareAtCache[id] = metas[id].compare_at;
+          });
+          if (hasExternalAdd()) priceExternalAdd(metas);
+          clearTimeout(fallback);
+          openOnce();
+        });
       };
       this._onAddFailed = () => {
         if (this._ajaxStore) clearExternalAdd();
@@ -5276,6 +5491,7 @@
       var cart = getOptimisticCart2();
       if (!cart) return;
       if (this._hasUnpricedLines(cart)) return;
+      if (hasExternalAdd()) return;
       var seq = ++this._promoSeq;
       var sentSig = this._cartSignature(cart);
       try {
