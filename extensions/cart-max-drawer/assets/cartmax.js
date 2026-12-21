@@ -3206,6 +3206,26 @@
     if (!add.length && !remove.length) return null;
     return l2.slice();
   }
+  function overlayPendingAdds(base, pending) {
+    if (!base || !pending || !pending.length) return base;
+    var items = (base.items || []).slice();
+    for (var p2 = 0; p2 < pending.length; p2++) {
+      var add = pending[p2];
+      var sig = lineSignature(add);
+      var idx = -1;
+      for (var i2 = 0; i2 < items.length; i2++) {
+        if (lineSignature(items[i2]) === sig) {
+          idx = i2;
+          break;
+        }
+      }
+      if (idx === -1) items.unshift(add);
+      else items[idx] = Object.assign({}, items[idx], { quantity: (items[idx].quantity || 0) + (add.quantity || 1) });
+    }
+    var count = 0;
+    for (var c2 = 0; c2 < items.length; c2++) count += items[c2].quantity || 0;
+    return Object.assign({}, base, { items, item_count: count });
+  }
 
   // src/cart-store.js
   var _state = {
@@ -3485,7 +3505,39 @@
     return _state2;
   }
   function getOptimisticCart2() {
+    var base = _state2.localCart || _state2.serverCart;
+    return _external ? overlayPendingAdds(base, _external.items) : base;
+  }
+  function getBaseCart() {
     return _state2.localCart || _state2.serverCart;
+  }
+  var _external = null;
+  var EXTERNAL_ADD_TIMEOUT_MS = 1e4;
+  function showExternalAdd(items) {
+    var valid = (items || []).filter(function(it) {
+      return it && Number(it.id) > 0;
+    });
+    if (!valid.length) return false;
+    var base = _state2.serverCart || _state2.localCart;
+    var pending = valid.map(function(it) {
+      var meta = Number(it.product_id) > 0 ? { product_id: Number(it.product_id) } : {};
+      return createOptimisticItem(it.id, Math.max(1, Number(it.quantity) || 1), it.properties || {}, meta);
+    });
+    if (_external) {
+      clearTimeout(_external.timer);
+      _external.items = _external.items.concat(pending);
+    } else {
+      _external = { items: pending, baseCount: base ? base.item_count || 0 : 0 };
+    }
+    _external.timer = setTimeout(clearExternalAdd, EXTERNAL_ADD_TIMEOUT_MS);
+    notify2();
+    return true;
+  }
+  function clearExternalAdd() {
+    if (!_external) return;
+    clearTimeout(_external.timer);
+    _external = null;
+    notify2();
   }
   try {
     if (typeof window !== "undefined") {
@@ -3504,6 +3556,10 @@
   function reconcileFromServer(serverCart, force) {
     if (!serverCart) return;
     _state2.serverCart = serverCart;
+    if (_external && (serverCart.item_count || 0) > _external.baseCount) {
+      clearTimeout(_external.timer);
+      _external = null;
+    }
     if (force || !_syncing2 && !_pendingResolve2) {
       _state2.localCart = serverCart;
     }
@@ -4239,13 +4295,17 @@
         }
       };
       this._openedForAdd = 0;
-      this._onAddStart = () => {
+      this._onAddStart = (e2) => {
+        var items = e2 && e2.detail && e2.detail.items;
+        if (!this._ajaxStore || !items || !items.length) return;
+        if (!showExternalAdd(items)) return;
         if (!this._behavior.auto_open_on_add) return;
         if (this.state.visible && this.state.open) return;
         this._openedForAdd = Date.now();
         this.openDrawer();
       };
       this._onAddFailed = () => {
+        if (this._ajaxStore) clearExternalAdd();
         var opened = this._openedForAdd;
         this._openedForAdd = 0;
         if (opened && Date.now() - opened < 15e3 && this.state.open) this.close();
@@ -5137,13 +5197,15 @@
     // add/remove no longer waits on the server round-trip (fixes the "gift not
     // removed below threshold" bug + the "Free gift" skeleton).
     _maybeRunAjaxPromo(cart) {
-      this._reconcileLocalGifts(cart);
+      this._reconcileLocalGifts(getBaseCart() || cart);
       var sig = this._cartSignature(cart);
       if (sig === this._lastPromoSig) return;
       this._lastPromoSig = sig;
-      if (!window.__cartxDisableLocalBar && !this._hasUnpricedLines(cart)) {
+      if (!window.__cartxDisableLocalBar) {
         try {
-          dispatchLocalBar(cart, cartHasDiscounts(cart) ? { quantityOnly: true } : void 0);
+          var unpriced = this._hasUnpricedLines(cart);
+          var painted = dispatchLocalBar(cart, unpriced || cartHasDiscounts(cart) ? { quantityOnly: true } : void 0);
+          this._localBarForUnpriced = unpriced && painted;
         } catch (_2) {
         }
       }
@@ -5209,6 +5271,7 @@
       if (!cart) return;
       if (this._hasUnpricedLines(cart)) return;
       var seq = ++this._promoSeq;
+      var sentSig = this._cartSignature(cart);
       try {
         var result = await callEvaluate(cart);
         if (seq !== this._promoSeq) return;
@@ -5221,6 +5284,8 @@
           }
           return;
         }
+        var nowCart = getOptimisticCart2();
+        if (nowCart && this._cartSignature(nowCart) !== sentSig) return;
         window.dispatchEvent(new CustomEvent("cartmax:eval-result", {
           detail: Object.assign({}, result, { _server: true })
         }));
@@ -5498,7 +5563,7 @@
     }
     // ── Render: Progress Bar ──────────────────────────────────
     renderProgressBar() {
-      if (this._hasUnpricedLines(this.state.cart)) {
+      if (this._hasUnpricedLines(this.state.cart) && !this._localBarForUnpriced) {
         return /* @__PURE__ */ k("div", { id: "cartmax-progress", class: "cartmax-progress cartmax-progress-skeleton", "aria-busy": "true" }, /* @__PURE__ */ k("div", { class: "cartmax-skel cartmax-skel-line cartmax-skel-msg" }), /* @__PURE__ */ k("div", { class: "cartmax-skel cartmax-skel-track" }), /* @__PURE__ */ k("span", { class: "visually-hidden" }, "Updating rewards\u2026"));
       }
       var result = this.state.evalResult;

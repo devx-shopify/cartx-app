@@ -23,7 +23,7 @@
 import { internalFetch, fetchCart, cartUpdateAll } from './helpers';
 import {
   getCartDifference, addItemToLocalCart, createOptimisticItem, setLineQuantity,
-  lineSignature, recalcTotals,
+  lineSignature, recalcTotals, overlayPendingAdds,
 } from './cart-optimistic';
 
 // ── State + pub/sub ───────────────────────────────────────
@@ -65,8 +65,53 @@ export function isAjaxCartStoreEnabled(config) {
 
 export function getState() { return _state; }
 
-// What the UI renders: the optimistic local cart (falls back to server).
-export function getOptimisticCart() { return _state.localCart || _state.serverCart; }
+// What the UI renders: the optimistic local cart (falls back to server), plus
+// any theme add still in flight (see showExternalAdd).
+export function getOptimisticCart() {
+  var base = _state.localCart || _state.serverCart;
+  return _external ? overlayPendingAdds(base, _external.items) : base;
+}
+
+// The cart without the in-flight theme add — what promotions/gifts act on.
+export function getBaseCart() { return _state.localCart || _state.serverCart; }
+
+// ── Theme add-to-cart in flight (display only) ────────────
+// The theme's own /cart/add request is already on its way, so this must NEVER
+// send anything: the pending lines live outside localCart, which is what the
+// sync diffs, so they can't be added twice. They disappear when the server
+// cart shows the add (reconcileFromServer), when the add fails
+// (clearExternalAdd), or after a safety timeout.
+var _external = null;   // { items, baseCount, timer }
+var EXTERNAL_ADD_TIMEOUT_MS = 10000;
+
+// items: [{ id, quantity, properties, product_id? }] parsed from the theme's
+// request. product_id (when the form sends it) lets the line count toward
+// product/collection-scoped milestones while it is still a placeholder.
+export function showExternalAdd(items) {
+  var valid = (items || []).filter(function (it) { return it && Number(it.id) > 0; });
+  if (!valid.length) return false;
+  var base = _state.serverCart || _state.localCart;
+  var pending = valid.map(function (it) {
+    var meta = Number(it.product_id) > 0 ? { product_id: Number(it.product_id) } : {};
+    return createOptimisticItem(it.id, Math.max(1, Number(it.quantity) || 1), it.properties || {}, meta);
+  });
+  if (_external) {
+    clearTimeout(_external.timer);
+    _external.items = _external.items.concat(pending);
+  } else {
+    _external = { items: pending, baseCount: base ? (base.item_count || 0) : 0 };
+  }
+  _external.timer = setTimeout(clearExternalAdd, EXTERNAL_ADD_TIMEOUT_MS);
+  notify();
+  return true;
+}
+
+export function clearExternalAdd() {
+  if (!_external) return;
+  clearTimeout(_external.timer);
+  _external = null;
+  notify();
+}
 
 // Debug handle — inspect from the console via window.__cartxAjaxStore.getState().
 try {
@@ -95,6 +140,11 @@ export function init(serverCart) {
 export function reconcileFromServer(serverCart, force) {
   if (!serverCart) return;
   _state.serverCart = serverCart;
+  // The theme's add has landed: the real line replaces the pending one.
+  if (_external && (serverCart.item_count || 0) > _external.baseCount) {
+    clearTimeout(_external.timer);
+    _external = null;
+  }
   // Snap the UI when idle, or when the caller has an authoritative cart it wants
   // reflected immediately (e.g. a coupon apply/remove, which is a direct awaited
   // update.js call — its result IS the truth, so it must show without waiting).
