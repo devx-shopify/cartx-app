@@ -7,7 +7,7 @@ import { isGraphqlCartEnabled, isStorefrontReady, fetchProductAvailability, fetc
 import { pickRecommendations, selectUpsells } from '../../lib/upsell-recs.js';
 import { adjustedTotal, adjustedQty } from '../../lib/upsell-rank.js';
 import { initStore as gqlInitStore, subscribe as gqlSubscribe, getOptimisticCart as gqlGetCart, changeQuantity as gqlChangeQuantity, removeLine as gqlRemoveLine, addLine as gqlAddLine, applyDiscountCode as gqlApplyCoupon, removeDiscountCode as gqlRemoveCoupon, whenSettled as gqlWhenSettled } from './cart-store';
-import { isAjaxCartStoreEnabled, subscribe as ajaxSubscribe, getOptimisticCart as ajaxGetCart, init as ajaxInit, reconcileFromServer as ajaxReconcile, addLine as ajaxAddLine, changeQuantity as ajaxChangeQty, removeLine as ajaxRemoveLine, whenSettled as ajaxWhenSettled, getState as ajaxGetState, onAddRejected as ajaxOnAddRejected, cartHasDiscounts } from './ajax-cart-store';
+import { isAjaxCartStoreEnabled, subscribe as ajaxSubscribe, getOptimisticCart as ajaxGetCart, init as ajaxInit, reconcileFromServer as ajaxReconcile, addLine as ajaxAddLine, changeQuantity as ajaxChangeQty, removeLine as ajaxRemoveLine, whenSettled as ajaxWhenSettled, getState as ajaxGetState, onAddRejected as ajaxOnAddRejected, cartHasDiscounts, getBaseCart as ajaxGetBaseCart, showExternalAdd as ajaxShowExternalAdd, clearExternalAdd as ajaxClearExternalAdd } from './ajax-cart-store';
 import { sectionShownOnPage } from '../../lib/page-target.js';
 import { tracker } from './tracker';
 import { ANALYTICS_EVENTS } from './analytics-events';
@@ -392,18 +392,27 @@ export default class CartDrawer extends Component {
       }
     };
 
-    // Theme add-to-cart started (signalled by the app embed's fetch/XHR patch):
-    // open now rather than ~1s later when /cart/add + /cart.js come back. The
-    // line itself appears when the cart refresh lands. If the add is rejected
-    // (out of stock etc.) and nothing else changed, close again.
+    // Theme add-to-cart started (signalled by the app embed's fetch/XHR patch,
+    // with the variant + quantity it read from the request). Show the add NOW
+    // — the matching line's quantity goes up, or a placeholder line appears —
+    // and open the drawer on it, instead of ~1s later when /cart/add + /cart.js
+    // come back. Display only: the theme's request is the one that adds.
+    // When the request can't be read (no items), we don't open early: opening
+    // on the old cart (or "Your cart is empty") for a second reads as broken.
+    // The drawer then opens on the real cart, as before. If the add is rejected
+    // (out of stock etc.), the pending line goes and the drawer closes again.
     this._openedForAdd = 0;
-    this._onAddStart = () => {
+    this._onAddStart = (e) => {
+      var items = e && e.detail && e.detail.items;
+      if (!this._ajaxStore || !items || !items.length) return;
+      if (!ajaxShowExternalAdd(items)) return;
       if (!this._behavior.auto_open_on_add) return;
       if (this.state.visible && this.state.open) return;
       this._openedForAdd = Date.now();
       this.openDrawer();
     };
     this._onAddFailed = () => {
+      if (this._ajaxStore) ajaxClearExternalAdd();
       var opened = this._openedForAdd;
       this._openedForAdd = 0;
       if (opened && Date.now() - opened < 15000 && this.state.open) this.close();
@@ -1454,7 +1463,9 @@ export default class CartDrawer extends Component {
   // add/remove no longer waits on the server round-trip (fixes the "gift not
   // removed below threshold" bug + the "Free gift" skeleton).
   _maybeRunAjaxPromo(cart) {
-    this._reconcileLocalGifts(cart);
+    // Gifts follow the confirmed cart, never a theme add still in flight
+    // (it may yet be rejected), so reconcile against the base cart.
+    this._reconcileLocalGifts(ajaxGetBaseCart() || cart);
     var sig = this._cartSignature(cart);
     if (sig === this._lastPromoSig) return;
     this._lastPromoSig = sig;
@@ -1468,7 +1479,8 @@ export default class CartDrawer extends Component {
     // be worse than waiting:
     //   1. kill switch — turn the whole thing off at runtime, no redeploy.
     //   2. unpriced lines — the cart contains a placeholder we can't price;
-    //      the skeleton is showing and any local number would be fiction.
+    //      the skeleton is showing and any local money would be fiction, so
+    //      only an item-count bar paints (see the note under 3).
     //   3. cartHasDiscounts — coupons, automatic and volume discounts are
     //      computed server-side and a client `price × qty` estimate is known to
     //      be wrong for them (see the note on cartHasDiscounts). These carts
@@ -1476,9 +1488,15 @@ export default class CartDrawer extends Component {
     //      Exception: a bar whose tiers all count ITEMS is exact locally even
     //      with discounts (item counts don't depend on money), so it still
     //      paints instantly — buy-X-get-Y pages no longer wait on the server.
-    if (!window.__cartxDisableLocalBar && !this._hasUnpricedLines(cart)) {
+    //      A placeholder line still has a quantity, so an item-count bar can
+    //      move with it (the shopper sees the bar step the moment they add).
+    if (!window.__cartxDisableLocalBar) {
       try {
-        dispatchLocalBar(cart, cartHasDiscounts(cart) ? { quantityOnly: true } : undefined);
+        var unpriced = this._hasUnpricedLines(cart);
+        var painted = dispatchLocalBar(cart, (unpriced || cartHasDiscounts(cart)) ? { quantityOnly: true } : undefined);
+        // Lets renderProgressBar keep the (exact) item-count bar instead of
+        // the "Updating rewards" skeleton while a placeholder line shows.
+        this._localBarForUnpriced = unpriced && painted;
       } catch (_) { /* never block the server path */ }
     }
     if (this._ajaxPromoTimer) clearTimeout(this._ajaxPromoTimer);
@@ -1560,6 +1578,7 @@ export default class CartDrawer extends Component {
     // Sequence guard: a slow reply for an older cart must never overwrite the
     // bar for a newer one (rapid adds land replies out of order).
     var seq = ++this._promoSeq;
+    var sentSig = this._cartSignature(cart);
     try {
       var result = await callEvaluate(cart);
       if (seq !== this._promoSeq) return;
@@ -1572,6 +1591,13 @@ export default class CartDrawer extends Component {
         }
         return;
       }
+      // The cart changed while this was in flight (e.g. a second quick "+"):
+      // this reply is for a cart the shopper no longer has, and painting it
+      // would step the bar BACK before the next reply steps it forward again.
+      // A newer evaluation is already scheduled for the current cart (every
+      // signature change schedules one), and the local bar already shows it.
+      var nowCart = ajaxGetCart();
+      if (nowCart && this._cartSignature(nowCart) !== sentSig) return;
       // Server drives the bar/ribbon/coupons only — gifts are reconciled locally
       // in _reconcileLocalGifts, so we don't apply to_add/to_remove here.
       window.dispatchEvent(new CustomEvent('cartmax:eval-result', {
@@ -1887,7 +1913,9 @@ export default class CartDrawer extends Component {
     // While any line is unpriced the last eval describes a cart that no longer
     // exists, and showing its tiers would tell the shopper their rewards are
     // locked when they may well have just unlocked them.
-    if (this._hasUnpricedLines(this.state.cart)) {
+    // Exception: an item-count bar was just repainted locally for this very
+    // cart (_maybeRunAjaxPromo), so it is exact and steps with the add.
+    if (this._hasUnpricedLines(this.state.cart) && !this._localBarForUnpriced) {
       return (
         <div id="cartmax-progress" class="cartmax-progress cartmax-progress-skeleton" aria-busy="true">
           <div class="cartmax-skel cartmax-skel-line cartmax-skel-msg" />

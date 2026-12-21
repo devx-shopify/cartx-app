@@ -243,3 +243,28 @@ export function getDiscountCodesUpdate(serverCart, localCart) {
   if (!add.length && !remove.length) return null;
   return l.slice();   // desired final set = local codes
 }
+
+// Show a theme add-to-cart that is still in flight, on top of `base`, WITHOUT
+// it becoming part of the cart the sync diffs. `pending` are optimistic lines
+// built once (stable keys) from the add request: a line matching an existing
+// one (same variant + properties) raises its quantity, otherwise the pending
+// line (an unpriced placeholder) goes on top. Money is held at the base
+// values: we only know the quantity, and with discounts only the server knows
+// the money. Returns `base` unchanged when there is nothing pending.
+export function overlayPendingAdds(base, pending) {
+  if (!base || !pending || !pending.length) return base;
+  var items = (base.items || []).slice();
+  for (var p = 0; p < pending.length; p++) {
+    var add = pending[p];
+    var sig = lineSignature(add);
+    var idx = -1;
+    for (var i = 0; i < items.length; i++) {
+      if (lineSignature(items[i]) === sig) { idx = i; break; }
+    }
+    if (idx === -1) items.unshift(add);
+    else items[idx] = Object.assign({}, items[idx], { quantity: (items[idx].quantity || 0) + (add.quantity || 1) });
+  }
+  var count = 0;
+  for (var c = 0; c < items.length; c++) count += (items[c].quantity || 0);
+  return Object.assign({}, base, { items: items, item_count: count });
+}
