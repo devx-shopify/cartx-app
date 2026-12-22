@@ -6,7 +6,7 @@ How to set up the new Just Herbs cart design (Figma, frames "Cart Freebie" 1–3
 
 | File | What it is |
 |---|---|
-| `justherbs-cart-settings.json` | Customize Cart import file: colours, Figtree font, texts, item rows, coupon row and icon, "Special Price" row, recommendation cards, milestone colours and icons, and the Custom CSS |
+| `justherbs-cart-settings.json` | Customize Cart import file: colours, Figtree font, texts, item rows (coupon row off), "Special Price" row, recommendation cards, milestone colours and icons, and the Custom CSS |
 | `justherbs-cart-custom.css` | The same Custom CSS as a separate file, for review. Its icons are inline SVG, so nothing needs uploading |
 | `justherbs-cart-feasibility.md` / `.docx` | What ships, what differs, what needs development, client questions |
 | `assets/milestones/milestone-reached.svg`, `milestone-locked.svg` | Gift circle milestone icons (already in the import) |
@@ -47,18 +47,17 @@ cartx → **Customize Cart → Advanced → Backup & restore → Export settings
 | Cart items | Divider rows, large rounded images, compare-at price, "{pct}% Off" pill, bordered stepper, "REMOVE" as text, variant as a label with option names ("Color: 03 Honey Dew") |
 | Free gift line | "Free Gift" pill, no price |
 | Milestones | 6 px `#D9D9D9` track (track thickness Normal), green gradient fill (Custom CSS), label colour `#1C1B17`, Figma gift circle icons |
-| Coupons | "Coupons / Apply now and save extra! ›" row opening Offers & Coupons, code field, "All Coupons", locked coupons with "Add ₹X more", applied code as a chip, default coupon icon when a coupon has no Accent label |
+| Coupons | **Off** (client request, 22 Dec 2026): no Coupons row and no Offers & Coupons panel. Discounts still show in the item prices, savings strip, total and Price Breakup; codes can still be entered at checkout. See §5 |
 | Special Price | Special Offer row on, heading "Special Price", Compact cards, above "Recommended For you", off on the empty cart. **Collection blank**: pick it in §6 |
 | Recommendations | "Recommended For you", vertical cards with "+" below, discount %, compare-at price, also on the empty cart |
 | Footer | "You are saving {amount} on this product", "Total:", "View Price Breakup", full-width black Checkout with "Extra 5% OFF on UPI" and payment icons, trust message "Easy 7-Day Returns" |
 | Empty cart | "Cart is Empty", "Add products to your cart to avail Offers and Freebies.", "Shop Products" → `/collections/all` |
 | Price breakup | "Discount On MRP", shipping rules *(placeholder)* |
-| Sections | Progress bar, claim gifts, coupons, Special Offer, recommendations on; offer cards and bottom ribbon off |
-| Custom CSS | Figtree type scale, header bag icon and badge, milestone band, divider item rows, recommendation cards, coupon row, footer layout, "Total:" label, trust row |
+| Sections | Progress bar, claim gifts, Special Offer, recommendations on; coupons, offer cards and bottom ribbon off |
+| Custom CSS | Figtree type scale, header bag icon and badge, milestone band, divider item rows, recommendation cards, footer layout, "Total:" label, trust row |
 
 **Text you may need to change**
 - "Extra 5% OFF on UPI": Content → Buttons & labels → Cart items → Small line in the checkout button
-- "Apply now and save extra!": Content → Buttons & labels → Coupons → Second line on the coupon row
 - Savings wording ("on this product" vs "on this order", client question): Content → savings label
 - "Easy 7-Day Returns": Content → checkout trust message
 - **"Secure Checkout"** (the second trust item) is in the Custom CSS (`.cartmax-footer-trust::after`); change it there in both the CSS and the JSON
@@ -91,18 +90,15 @@ Under **Settings → Progress bar**, drag the tiers into the order ₹499, ₹59
 
 The gift appears as a row with the green "Free Gift" pill and no REMOVE.
 
-## 5. Coupons
+## 5. Coupons (turned off)
 
-Create the codes in Shopify (**Discounts**) first. Then for each code, cartx → **Promotions → Create → Coupon**:
+The client asked to remove the coupon section (22 Dec 2026). In cartx → **Customize Cart → Sections**, turn off **Discount codes** and save. The import file already has it off (`sections.show_coupons: false`).
 
-| Field | Value |
-|---|---|
-| Shopify discount | The client's code *(placeholder)* |
-| Accent label | e.g. `20% OFF`, shown in the coupon card strip. Without it the strip shows the coupon icon (Customize Cart → Coupons → Coupon icon: Default / None / Custom SVG) |
-| Savings text | e.g. `You can save ₹130 on this order` |
-| Min. cart total / quantity | As per the code's minimum |
+This hides only two things: the "Coupons / Apply now and save extra! ›" row and the **Offers & Coupons** panel it opens. Everything else that shows a discount stays: discounted item prices and "% Off" pills, the free B2G2 lines, "You are saving ₹X", the footer total with MRP struck through, and the Price Breakup with its itemized discount rows. Automatic discounts (10% above ₹649, B1G1, B2G2) keep applying.
 
-The cart shows the single "Coupons ›" row; tapping it opens **Offers & Coupons** with the code field and "All Coupons". Coupons the cart doesn't qualify for yet show "Add ₹X more to apply this coupon".
+One side effect: the applied-code chip lived in the coupon row, so a code used from a link or at checkout still shows its savings in the prices, total and Price Breakup, but its name and the ✕ to remove it don't show in the cart. Shoppers can still enter codes at checkout.
+
+To bring the row back, turn **Discount codes** on again; the Coupon promotions in cartx → Promotions are kept. The coupon row styling was removed from the Custom CSS, so it would show in the default cartx style (the old block is in git before this change).
 
 ## 6. Recommendations ("Special Price" and "Recommended For you")
 
@@ -122,10 +118,10 @@ Check on a phone (or a 390 px window) against the three Figma screens in `.build
 
 | # | Check | Expected |
 |---|---|---|
-| 1 | Add one product | Bag icon, "Cart" with brown badge, milestone band with the bold parts of the message, divider item row with "Color: …", "Special Price" row, "Recommended For you", "Coupons ›" row, savings strip, "Total:", black Checkout with "Extra 5% OFF on UPI" and payment icons, trust row |
+| 1 | Add one product | Bag icon, "Cart" with brown badge, milestone band with the bold parts of the message, divider item row with "Color: …", "Special Price" row, "Recommended For you", no Coupons row, savings strip, "Total:", black Checkout with "Extra 5% OFF on UPI" and payment icons, trust row |
 | 2 | Cross ₹599 | Second gift circle turns green; the "Free Gift" row appears |
 | 3 | Quantity and REMOVE | Stepper updates the line; REMOVE removes it |
-| 4 | Coupons › | Offers & Coupons with the code field and "All Coupons"; apply a code, the savings update; the back arrow returns to the cart |
+| 4 | No coupons | No "Coupons ›" row in the cart. With a discount applied (automatic, or a code at checkout), the item prices, savings strip, "Total:" and Price Breakup still show it |
 | 5 | View Price Breakup | Price breakup sheet with "Discount On MRP" and the shipping rules |
 | 6 | Recommendation and Special Price "+" | Adds the product; a Special Price card then drops out of the row |
 | 7 | Empty the cart | "Cart is Empty", subtitle, "Shop Products" button, recommendations |
