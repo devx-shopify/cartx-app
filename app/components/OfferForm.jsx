@@ -2,6 +2,7 @@ import { useState, forwardRef, useImperativeHandle } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { isFrozenHandle } from "../lib/constants.js";
 import VariantList, { extractVariantData } from "./VariantList.jsx";
+import { unsellableReason } from "../lib/sellable.js";
 import TargetingSection from "./TargetingSection.jsx";
 import TagTargetingSection from "./TagTargetingSection.jsx";
 import VStack from "./VStack.jsx";
@@ -16,6 +17,7 @@ function buildVariantDisplay(ids, dataMap) {
       title: d.title || vid,
       variant_title: null,
       image: d.image || "",
+      hidden: unsellableReason(d),
     };
   });
 }
@@ -132,6 +134,9 @@ export default forwardRef(function OfferForm(
   const [collectionId, setCollectionId] = useState(
     offer?.source?.collection_id ?? "",
   );
+  const [collectionTitle, setCollectionTitle] = useState(
+    offer?.source?.collection_title ?? "",
+  );
   const [triggerType, setTriggerType] = useState(
     offer?.trigger?.price_threshold
       ? "price"
@@ -235,7 +240,10 @@ export default forwardRef(function OfferForm(
       multiple: false,
       action: "select",
     });
-    if (selection?.[0]) setCollectionId(selection[0].id);
+    if (selection?.[0]) {
+      setCollectionId(selection[0].id);
+      setCollectionTitle(selection[0].title || "");
+    }
   }
   async function pickGiftVariants() {
     const selection = await shopify.resourcePicker({
@@ -324,7 +332,11 @@ export default forwardRef(function OfferForm(
           ? undefined
           : sourceType === "product"
             ? { type: "product", product_variant_ids: productVariantIds }
-            : { type: "collection", collection_id: collectionId },
+            : {
+                type: "collection",
+                collection_id: collectionId,
+                ...(collectionTitle ? { collection_title: collectionTitle } : {}),
+              },
       trigger:
         rewardType === "volume_discount"
           ? {
@@ -750,9 +762,17 @@ export default forwardRef(function OfferForm(
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <s-button onClick={pickCollection}>Select collection</s-button>
               {collectionId && (
-                <s-badge tone="success">Collection selected</s-badge>
+                <s-badge tone="success">
+                  {collectionTitle || "Collection selected"}
+                </s-badge>
               )}
             </div>
+          )}
+          {sourceType === "collection" && (
+            <s-text color="subdued">
+              Only products in this collection count toward the trigger
+              {rewardType === "volume_discount" ? " and get the discount" : ""}.
+            </s-text>
           )}
         </VStack>
       </s-section>
@@ -812,13 +832,13 @@ export default forwardRef(function OfferForm(
                   label="Top message"
                   value={barTopMessage}
                   onInput={(e) => setBarTopMessage(e.target.value)}
-                  details="Message above the bar. Use [[ price ]] for remaining amount"
+                  details="Message above the bar. Use [[ price ]] for the remaining amount or [[ qty ]] for the remaining items, and **double asterisks** for bold text"
                 />
                 <s-text-field
                   label="Ribbon message"
                   value={barRibbonMessage}
                   onInput={(e) => setBarRibbonMessage(e.target.value)}
-                  details="Shown in the bottom ribbon when this is the next milestone"
+                  details="Shown in the bottom ribbon when this is the next milestone. Use **double asterisks** for bold text"
                 />
               </>
             )}

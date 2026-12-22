@@ -20,10 +20,11 @@
 // NOT wired into the live drawer yet (built behind the `ajax_cart_store` flag).
 // =============================================================
 
+import { getCachedVariant } from './variant-lookup';
 import { internalFetch, fetchCart, cartUpdateAll } from './helpers';
 import {
   getCartDifference, addItemToLocalCart, createOptimisticItem, setLineQuantity,
-  lineSignature, recalcTotals,
+  lineSignature, recalcTotals, overlayPendingAdds,
 } from './cart-optimistic';
 
 // ── State + pub/sub ───────────────────────────────────────
@@ -65,8 +66,87 @@ export function isAjaxCartStoreEnabled(config) {
 
 export function getState() { return _state; }
 
-// What the UI renders: the optimistic local cart (falls back to server).
-export function getOptimisticCart() { return _state.localCart || _state.serverCart; }
+// What the UI renders: the optimistic local cart (falls back to server), plus
+// any theme add still in flight (see showExternalAdd).
+export function getOptimisticCart() {
+  var base = _state.localCart || _state.serverCart;
+  // On a cart that already carries discounts (B1G1, % off, codes) a local
+  // price × qty is often wrong (e.g. the 2nd unit is free), so the new line
+  // shows at once but the total waits for the server — as the stepper does.
+  return _external ? overlayPendingAdds(base, _external.items, { keepMoney: cartHasDiscounts(base) }) : base;
+}
+
+// The cart without the in-flight theme add — what promotions/gifts act on.
+export function getBaseCart() { return _state.localCart || _state.serverCart; }
+
+// ── Theme add-to-cart in flight (display only) ────────────
+// The theme's own /cart/add request is already on its way, so this must NEVER
+// send anything: the pending lines live outside localCart, which is what the
+// sync diffs, so they can't be added twice. They disappear when the server
+// cart shows the add (reconcileFromServer), when the add fails
+// (clearExternalAdd), or after a safety timeout.
+var _external = null;   // { items, baseCount, timer }
+var EXTERNAL_ADD_TIMEOUT_MS = 10000;
+
+// items: [{ id, quantity, properties, product_id? }] parsed from the theme's
+// request. product_id (when the form sends it) lets the line count toward
+// product/collection-scoped milestones while it is still a placeholder.
+export function showExternalAdd(items) {
+  var valid = (items || []).filter(function (it) { return it && Number(it.id) > 0; });
+  if (!valid.length) return false;
+  var base = _state.serverCart || _state.localCart;
+  var pending = valid.map(function (it) { return externalLine(it, getCachedVariant(it.id)); });
+  if (_external) {
+    clearTimeout(_external.timer);
+    _external.items = _external.items.concat(pending);
+  } else {
+    _external = { items: pending, baseCount: base ? (base.item_count || 0) : 0 };
+  }
+  _external.timer = setTimeout(clearExternalAdd, EXTERNAL_ADD_TIMEOUT_MS);
+  notify();
+  return true;
+}
+
+// A theme-add line for display. With `meta` (variant lookup) it is a real,
+// priced line; without, an unpriced placeholder. `_cartx_external` marks it as
+// not yet on the server, so nothing evaluates or acts on it.
+function externalLine(it, meta) {
+  var m = meta ? Object.assign({}, meta) : {};
+  // Like a real /cart.js line, original price = price (compare-at is shown via
+  // the drawer's compare-at cache). Otherwise MRP would read as a discount and
+  // the cart would look discounted, which skips the instant local bar.
+  delete m.compare_at;
+  if (Number(it.product_id) > 0) m.product_id = Number(it.product_id);
+  var line = createOptimisticItem(it.id, Math.max(1, Number(it.quantity) || 1), it.properties || {}, m);
+  if (m.options_with_values) line.options_with_values = m.options_with_values;
+  line._cartx_external = true;
+  return line;
+}
+
+// Variant data arrived for placeholders still showing: swap them for priced
+// lines (same quantity/properties). No-op once the add has been reconciled.
+export function priceExternalAdd(metasById) {
+  if (!_external || !metasById) return false;
+  var changed = false;
+  _external.items = _external.items.map(function (line) {
+    if (!line._cartx_unpriced) return line;
+    var meta = metasById[String(line.variant_id)];
+    if (!meta) return line;
+    changed = true;
+    return externalLine({ id: line.variant_id, quantity: line.quantity, properties: line.properties, product_id: line.product_id }, meta);
+  });
+  if (changed) notify();
+  return changed;
+}
+
+export function hasExternalAdd() { return !!_external; }
+
+export function clearExternalAdd() {
+  if (!_external) return;
+  clearTimeout(_external.timer);
+  _external = null;
+  notify();
+}
 
 // Debug handle — inspect from the console via window.__cartxAjaxStore.getState().
 try {
@@ -95,6 +175,11 @@ export function init(serverCart) {
 export function reconcileFromServer(serverCart, force) {
   if (!serverCart) return;
   _state.serverCart = serverCart;
+  // The theme's add has landed: the real line replaces the pending one.
+  if (_external && (serverCart.item_count || 0) > _external.baseCount) {
+    clearTimeout(_external.timer);
+    _external = null;
+  }
   // Snap the UI when idle, or when the caller has an authoritative cart it wants
   // reflected immediately (e.g. a coupon apply/remove, which is a direct awaited
   // update.js call — its result IS the truth, so it must show without waiting).
@@ -206,6 +291,23 @@ function isVidUnavailable(vid) {
 }
 function markVidUnavailable(vid) { _unavailableVids[vid] = Date.now(); }
 
+// The drawer listens for rejected adds so a gift or upsell card that Shopify
+// refused (draft product, off the Online Store, sold out) stops saying
+// "Claimed" and hides, instead of the line silently vanishing.
+var _rejectSubs = [];
+export function onAddRejected(fn) {
+  _rejectSubs.push(fn);
+  return function unsubscribe() {
+    var i = _rejectSubs.indexOf(fn);
+    if (i !== -1) _rejectSubs.splice(i, 1);
+  };
+}
+function notifyRejected(vids) {
+  for (var i = 0; i < _rejectSubs.length; i++) {
+    try { _rejectSubs[i](vids); } catch (e) { console.error('[cartx] ajax-store reject subscriber error:', e); }
+  }
+}
+
 async function runSync() {
   // _syncing is already claimed by queueSync(); release/hand-off on early return.
   if (!_state.localCart) { completeAndTriggerNext(); return; }
@@ -258,6 +360,7 @@ async function runSync() {
         // cooldown; localCart snaps to the server cart below, dropping the line.
         if (!addRes.ok) {
           items.forEach(function (it) { markVidUnavailable(it.id); });
+          notifyRejected(items.map(function (it) { return String(it.id); }));
         } else {
           // The add response already carries the real price/title/image for every
           // line it created. We used to read only `.ok` and throw the body away,

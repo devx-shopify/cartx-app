@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'crypto'
-import { checkRateLimit } from '../lib/rate-limit.server.js'
+import { checkProxyRateLimit, proxyClientKey } from '../lib/rate-limit.server.js'
 import { recordEventBatch } from '../lib/analytics.server.js'
 import { ANALYTICS_BOUNDS, ANALYTICS_SOURCES } from '../lib/analytics-events.js'
 
@@ -66,7 +66,9 @@ export const action = async ({ request }) => {
     return jsonResponse({ error: 'Missing shop' }, 400)
   }
 
-  const rateResult = checkRateLimit(`analytics:${shopId}`, { limit: 60 })
+  // Per shopper (IP) with a store-wide ceiling — a per-shop 60/min bucket
+  // dropped most events on busy stores.
+  const rateResult = checkProxyRateLimit('analytics', shopId, proxyClientKey(request))
   if (!rateResult.allowed) {
     return jsonResponse(
       { error: 'Rate limit exceeded', retry_after: rateResult.retryAfter },

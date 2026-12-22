@@ -243,3 +243,58 @@ export function getDiscountCodesUpdate(serverCart, localCart) {
   if (!add.length && !remove.length) return null;
   return l.slice();   // desired final set = local codes
 }
+
+// Show a theme add-to-cart that is still in flight, on top of `base`, WITHOUT
+// it becoming part of the cart the sync diffs. `pending` are optimistic lines
+// built once (stable keys) from the add request: a line matching an existing
+// one (same variant + properties) raises its quantity, otherwise the pending
+// line (an unpriced placeholder) goes on top. Money is held at the base
+// values: we only know the quantity, and with discounts only the server knows
+// the money. Returns `base` unchanged when there is nothing pending.
+export function overlayPendingAdds(base, pending, opts) {
+  var keepMoney = !!(opts && opts.keepMoney);
+  if (!base || !pending || !pending.length) return base;
+  var items = (base.items || []).slice();
+  // Money for priced pending lines (theme adds whose variant was looked up) is
+  // added on top of the base totals, so the footer shows the new subtotal at
+  // once. Base totals are kept as-is (not re-summed) so cart-level discounts
+  // already in them survive; discounts on the new line settle when the server
+  // cart arrives. Unpriced placeholders add no money (we don't know it).
+  var addTotal = 0, addOrig = 0;
+  for (var p = 0; p < pending.length; p++) {
+    var add = pending[p];
+    var qty = add.quantity || 1;
+    var priced = !add._cartx_unpriced && !keepMoney;
+    var sig = lineSignature(add);
+    var idx = -1;
+    for (var i = 0; i < items.length; i++) {
+      if (lineSignature(items[i]) === sig) { idx = i; break; }
+    }
+    if (idx === -1) {
+      items.unshift(add);
+      if (priced) { addTotal += add.final_line_price || 0; addOrig += add.original_line_price || add.line_price || 0; }
+    } else {
+      var cur = items[idx];
+      var patch = { quantity: (cur.quantity || 0) + qty, _cartx_external: true };
+      if (priced) {
+        var unit = cur.final_price != null ? cur.final_price : (add.final_price || 0);
+        var unitOrig = cur.original_price != null ? cur.original_price : (add.original_price || unit);
+        patch.final_line_price = (cur.final_line_price || 0) + unit * qty;
+        patch.line_price = (cur.line_price || 0) + unit * qty;
+        patch.original_line_price = (cur.original_line_price || 0) + unitOrig * qty;
+        addTotal += unit * qty; addOrig += unitOrig * qty;
+      }
+      items[idx] = Object.assign({}, cur, patch);
+    }
+  }
+  var count = 0;
+  for (var c = 0; c < items.length; c++) count += (items[c].quantity || 0);
+  var out = Object.assign({}, base, { items: items, item_count: count });
+  if (addTotal || addOrig) {
+    out.total_price = (base.total_price || 0) + addTotal;
+    out.items_subtotal_price = (base.items_subtotal_price != null ? base.items_subtotal_price : (base.total_price || 0)) + addTotal;
+    out.original_total_price = (base.original_total_price || base.total_price || 0) + addOrig;
+    out.total_discount = Math.max(0, out.original_total_price - out.total_price);
+  }
+  return out;
+}

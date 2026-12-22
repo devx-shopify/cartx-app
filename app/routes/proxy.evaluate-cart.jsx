@@ -1,15 +1,17 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { EvaluateCartRequestSchema } from "../lib/schemas.js";
-import { checkRateLimit } from "../lib/rate-limit.server.js";
+import { checkProxyRateLimit, proxyClientKey } from "../lib/rate-limit.server.js";
 import { loadConfig, normalizeThemeId } from "../lib/config.server.js";
 import { buildUpsellsPayload } from "../lib/upsells.server.js";
 import { loadStorefrontToken } from "../lib/storefront-token.server.js";
 import { adjustedTotal, adjustedQty, isFrozenPage, computeTotalSavings } from "../lib/helpers.server.js";
 import { evaluateOffers } from "../lib/evaluate/triggers.server.js";
 import { buildBar, getRibbonFromBar } from "../lib/evaluate/bar.server.js";
+import { offersPausedOnPage, pausedOnPage, sectionShownOnPage } from "../lib/page-target.js";
 import { resolveAvailableCoupons } from "../lib/evaluate/coupons.server.js";
 import { resolveClaimGifts } from "../lib/evaluate/claims.server.js";
 import { loadUpsellAddRates } from "../lib/upsell-stats.server.js";
+import { sellableConfig } from "../lib/evaluate/sellable.server.js";
 
 function verifyProxyHmac(requestUrl) {
   const secret = process.env.SHOPIFY_API_SECRET;
@@ -67,9 +69,19 @@ export const action = async ({ request }) => {
     return Response.json({ error: "Missing shop or theme_id" }, { status: 400 });
   }
 
-  const rateResult = checkRateLimit(shopId);
+  // Per shopper (cart token, else IP) with a store-wide ceiling. A single
+  // per-shop bucket capped the WHOLE store at 120/min and starved the bar on
+  // busy stores (Just Herbs, Dec 2026).
+  const rateResult = checkProxyRateLimit(
+    "eval",
+    shopId,
+    proxyClientKey(request, body && body.cart && body.cart.token),
+  );
   if (!rateResult.allowed) {
-    return Response.json({ error: "Rate limit exceeded" }, { status: 429 });
+    return Response.json(
+      { error: "Rate limit exceeded", retry_after: rateResult.retryAfter },
+      { status: 429, headers: { "Retry-After": String(rateResult.retryAfter || 1) } },
+    );
   }
 
   const parsed = EvaluateCartRequestSchema.safeParse({
@@ -106,7 +118,10 @@ export const action = async ({ request }) => {
 
   let config;
   try {
-    config = await loadConfig(shopId, themeId);
+    // Gifts and upsells whose product is draft / archived / off the Online
+    // Store are dropped here, so the drawer never offers something
+    // /cart/add.js will reject.
+    config = sellableConfig(await loadConfig(shopId, themeId));
   } catch (err) {
     console.error('[cartx] loadConfig error:', err);
     return Response.json({ error: "Config load failed" }, { status: 500 });
@@ -123,11 +138,16 @@ export const action = async ({ request }) => {
 
   let offerResult, bar, ribbon_message, availableCoupons, claimGifts;
   try {
-    offerResult = evaluateOffers(config.offers || [], cart, adjTotal, adjQty, page, customer);
-    bar = buildBar(config, page, adjTotal, adjQty, moneyFormat, customer);
+    // "Only this milestone" custom milestone on this page → gift offers and
+    // claim gifts pause here (the bar shows only that milestone). "Only this
+    // page's promotions" → only the ones not targeted at this page pause.
+    const paused = offersPausedOnPage(config, page, customer);
+    const isPaused = pausedOnPage(config, page, customer);
+    offerResult = evaluateOffers(config.offers || [], cart, adjTotal, adjQty, page, customer, { paused: isPaused });
+    bar = buildBar(config, page, adjTotal, adjQty, moneyFormat, customer, cart.items);
     ({ ribbon_message } = getRibbonFromBar(bar));
     availableCoupons = resolveAvailableCoupons(config.coupons || [], cart, page, customer);
-    claimGifts = resolveClaimGifts(config.claim_gifts || [], cart, adjTotal, adjQty, page, customer);
+    claimGifts = paused ? null : resolveClaimGifts((config.claim_gifts || []).filter((c) => !isPaused(c)), cart, adjTotal, adjQty, page, customer);
   } catch (err) {
     console.error('[cartx] Evaluate pipeline error:', err);
     return Response.json({ error: "Evaluation failed" }, { status: 500 });
@@ -172,8 +192,9 @@ export const action = async ({ request }) => {
 
   // Upsells never fail the whole response: on a DB hiccup the drawer just
   // renders without them.
+  // "Show on" hides upsells on chosen pages: skip the DB work there too.
   let upsells = null;
-  if (config.upsells?.enabled) {
+  if (config.upsells?.enabled && sectionShownOnPage(config.upsells.show_on, page)) {
     try {
       upsells = await buildUpsellsPayload({
         shopId,
@@ -198,20 +219,31 @@ export const action = async ({ request }) => {
       // product-presence trigger and the gift is never added. See rules.js.
       source: o.source,
       trigger: o.trigger,
-      reward: { type: o.reward.type, gift_variants: o.reward.gift_variants, gift_variant_data: o.reward.gift_variant_data, quantity_per_variant: o.reward.quantity_per_variant, add_mode: o.reward.add_mode },
+      reward: { type: o.reward.type, gift_variants: o.reward.gift_variants, gift_variant_data: o.reward.gift_variant_data, quantity_per_variant: o.reward.quantity_per_variant, add_mode: o.reward.add_mode, tiers: o.reward.tiers, discount_mode: o.reward.discount_mode },
       page_handles: o.page_handles,
       bar: o.bar,
+      // enabled + customer_tags let the drawer's shared bar builder
+      // (app/lib/progress-bar.js) pick exactly the server's milestones.
+      enabled: true,
+      customer_tags: o.customer_tags,
     })),
     // Minimal claim-gift data (id + trigger) so the drawer's local eval can pull
     // a claimed freebie the instant the cart drops below its threshold — same as
     // it does for offer gifts. Without this the client cache has no claim rules
     // and a stranded claim gift can leave a zero-total cart.
+    // bar/page_handles/customer_tags feed the drawer's instant progress bar,
+    // so claim milestones are drawn at once instead of popping in later.
     claim_gifts: (config.claim_gifts || []).filter((g) => g.enabled).map((g) => ({
       id: g.id,
       trigger: g.trigger,
+      enabled: true,
+      page_handles: g.page_handles,
+      customer_tags: g.customer_tags,
+      bar: g.bar,
     })),
     progress_bar: config.progress_bar,
     money_format: moneyFormat || '',
+    drawer: { layout: { price_decimals: config.drawer?.layout?.price_decimals } },
     // Storefront GraphQL cart (Phase A): public token (app-minted) + pinned API
     // version. Null until minted (drawer falls back to AJAX; flag off anyway).
     storefront_token: storefrontToken,

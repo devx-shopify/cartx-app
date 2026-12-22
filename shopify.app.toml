@@ -38,6 +38,14 @@ api_version = "2026-07"
   uri = "/webhooks/products/delete"
 
   [[webhooks.subscriptions]]
+  topics = [ "collections/update" ]
+  uri = "/webhooks/collections/update"
+
+  [[webhooks.subscriptions]]
+  topics = [ "collections/delete" ]
+  uri = "/webhooks/collections/delete"
+
+  [[webhooks.subscriptions]]
   compliance_topics = [ "customers/data_request" ]
   uri = "/webhooks/customers/data-request"
 
@@ -77,6 +85,17 @@ access.storefront = "public_read"
 
 [auth]
 redirect_urls = [ "https://cartx.fly.dev/auth/callback" ]
+
+# Required by Shopify since 2026-12-08 for apps that run code on the online
+# store (theme app extension + app proxy). Lists every outside origin that
+# storefront code contacts. Empty: the drawer talks only to the store's own
+# domain (/cart/*.js, /apps/cartx proxy, Storefront API) and Shopify-served
+# extension assets — the dotLottie player is self-hosted
+# (assets/cartx-lottie-player.js), not loaded from unpkg.com.
+# Add an origin here before any storefront code starts calling a new server.
+[network_access]
+allowed_sources = []
+allowed_navigation_hosts = []
 
 [app_proxy]
 url = "https://cartx.fly.dev/proxy"

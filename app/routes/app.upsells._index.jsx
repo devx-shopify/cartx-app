@@ -10,11 +10,14 @@ import TabNav from "../components/TabNav.jsx";
 import { OrderedProducts, Thumb, mergeSelection, productGid } from "../components/UpsellProducts.jsx";
 import { loadConfig, saveConfig, getShopAndTheme, getSelectedTheme } from "../lib/config.server.js";
 import { markStep } from "../lib/onboarding.server.js";
-import { UpsellSettingsSchema, UPSELL_CAP_LIMIT } from "../lib/schemas.js";
+import { UpsellSettingsSchema, SectionShowOnSchema, UPSELL_CAP_LIMIT } from "../lib/schemas.js";
+import ShowOnPages from "../components/ShowOnPages.jsx";
 import { listRules, deleteRules, setRulesEnabled, fetchDefaultProducts, getShopCurrency, friendlyError } from "../lib/upsells.server.js";
 import { planImport, applyImport, undoLastImport, lastImport } from "../lib/upsell-import.server.js";
 import { MAX_IMPORT_BYTES } from "../lib/upsell-csv.js";
 import { numericId } from "../lib/upsell-recs.js";
+import { syncSnapshotStatuses } from "../lib/product-sync.server.js";
+import { isSellable, unsellableReason } from "../lib/sellable.js";
 
 const PAGE_SIZE = 25;
 const SETTINGS_KEYS = ["enabled", "mode", "no_match", "fill_with_default", "sold_out", "max_visible", "max_per_trigger"];
@@ -36,13 +39,13 @@ async function context(request) {
 }
 
 export const loader = async ({ request }) => {
-  const { shopId, themeId } = await context(request);
+  const { admin, shopId, themeId } = await context(request);
   const url = new URL(request.url);
   const query = url.searchParams.get("q") || "";
   const page = Math.max(0, Number(url.searchParams.get("page")) || 0);
 
   const [config, currency, list, last] = await Promise.all([
-    loadConfig(shopId, themeId),
+    loadConfig(shopId, themeId).then((c) => syncSnapshotStatuses(admin, shopId, themeId, c)),
     getShopCurrency(shopId),
     listRules(shopId, themeId, { query, page, pageSize: PAGE_SIZE }),
     lastImport(shopId, themeId),
@@ -76,6 +79,11 @@ async function saveSettings({ admin, session, shopId, themeId }, body) {
   }
   const fieldErrors = settingsErrors(merged);
   if (Object.keys(fieldErrors).length) return { error: "Fix the highlighted fields.", fieldErrors };
+  if (body.settings?.show_on !== undefined) {
+    const showOn = SectionShowOnSchema.safeParse(body.settings.show_on);
+    if (!showOn.success) return { error: "The Show on pages couldn't be saved. Please check them and try again." };
+    merged.show_on = showOn.data;
+  }
   merged.max_visible = Number(merged.max_visible);
   merged.max_per_trigger = Number(merged.max_per_trigger);
   merged.strategies = { ...(config.upsells.strategies || {}) };
@@ -303,6 +311,10 @@ function SettingsTab({ form, setForm, fieldErrors, totalRules, totalDefaults, go
         </VStack>
       </s-section>
 
+      <s-section heading="Where upsells show">
+        <ShowOnPages value={form.show_on} onChange={set("show_on")} />
+      </s-section>
+
       <s-section heading="Appearance">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <s-text color="subdued">Card layout, size, heading and button text.</s-text>
@@ -357,9 +369,9 @@ function ruleWarnings(rule, catalog, cap) {
   const out = [];
   const trigger = catalog[rule.triggerProductId];
   if (!trigger) out.push({ tone: "critical", text: "Trigger product missing" });
-  else if (trigger.status !== "ACTIVE") out.push({ tone: "warning", text: "Trigger product not active" });
-  const inactive = rule.recommendedIds.filter((id) => !catalog[id] || catalog[id].status !== "ACTIVE").length;
-  if (inactive) out.push({ tone: "warning", text: `${inactive} not active` });
+  else if (!isSellable(trigger)) out.push({ tone: "warning", text: "Trigger product not live" });
+  const inactive = rule.recommendedIds.filter((id) => !catalog[id] || !isSellable(catalog[id])).length;
+  if (inactive) out.push({ tone: "warning", text: `${inactive} hidden in cart (not live)` });
   if (rule.recommendedIds.length > cap) out.push({ tone: "warning", text: `Over the limit of ${cap}` });
   return out;
 }
@@ -762,10 +774,15 @@ function settingsFrom(upsells) {
   const out = {};
   for (const key of SETTINGS_KEYS) out[key] = upsells[key];
   for (const key of STRATEGY_KEYS) out[`strategy_${key}`] = upsells.strategies?.[key]?.enabled === true;
+  out.show_on = upsells.show_on || { mode: "all", page_handles: [] };
   return out;
 }
+// Compare "Show on" by what it does, not by key order or page labels.
+function showOnKey(v) {
+  return JSON.stringify([v?.mode || "all", v?.page_handles || []]);
+}
 function defaultsFrom(upsells) {
-  return (upsells.products || []).map((p) => ({ id: numericId(p.product_id), title: p.title, image: p.image_url, price: p.price }));
+  return (upsells.products || []).map((p) => ({ id: numericId(p.product_id), title: p.title, image: p.image_url, price: p.price, hidden: unsellableReason(p) }));
 }
 
 export default function Upsells() {
@@ -789,7 +806,8 @@ export default function Upsells() {
 
   const dirty = useMemo(() => {
     const saved = settingsFrom(data.upsells);
-    const formChanged = FORM_KEYS.some((k) => String(form[k]) !== String(saved[k]));
+    const formChanged = FORM_KEYS.some((k) => String(form[k]) !== String(saved[k]))
+      || showOnKey(form.show_on) !== showOnKey(saved.show_on);
     const productsChanged = products.map((p) => p.id).join(",") !== defaultsFrom(data.upsells).map((p) => p.id).join(",");
     return formChanged || productsChanged;
   }, [form, products, data.upsells]);

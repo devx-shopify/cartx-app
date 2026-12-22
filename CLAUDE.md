@@ -12,6 +12,8 @@ Prisma/Postgres; deployed on Fly.io; Sentry monitoring; two Shopify Functions
   high-level phase map (P0–P6), §1–10 detailed reference, §11 per-phase deep-dives
   with a P0 result log and the P1 build-task breakdown.
 - `docs/cartx-overview-and-roadmap.md` — product/leadership overview + go-live roadmap.
+- `docs/drawer-settings.md` — every Customize Cart design setting: key, where it
+  lives, default, and the rule that defaults keep today's drawer.
 
 ## GraphQL migration — current status (as of 2026-06-16)
 - **Priority:** secondary. The P0 *go-live* (soul flower launch, then existing
@@ -39,12 +41,25 @@ Prisma/Postgres; deployed on Fly.io; Sentry monitoring; two Shopify Functions
   (Shopify CDN); server changes ship to Fly. CI (`.github/workflows/fly-deploy.yml`)
   deliberately excludes `app/drawer-src/**`, so a drawer-only push runs no CI —
   that is correct, not a failure.
-- `app/lib/upsell-rank.js` and `app/lib/upsell-recs.js` are imported by BOTH the
-  server and the drawer bundle (esbuild follows the relative import). They must
-  stay dependency-free (upsell-recs may import upsell-rank), and a change to
-  either needs BOTH deploys. upsell-rank.js is also the single home for
+- `app/lib/upsell-rank.js`, `app/lib/upsell-recs.js` and `app/lib/sellable.js`
+  are imported by BOTH the server and the drawer bundle (esbuild follows the
+  relative import). They must stay dependency-free (upsell-recs may import
+  upsell-rank and sellable), and a change to any of them needs BOTH deploys.
+  sellable.js is the single rule for "can the storefront sell this product"
+  (ACTIVE or UNLISTED, published to the Online Store); gifts and upsells that
+  fail it are picked in the admin but left out of evaluate-cart. upsell-rank.js is also the single home for
   `adjustedTotal` / `adjustedQty` — do not reintroduce local copies; three had
   already drifted apart once.
+- The progress bar is built by ONE shared module, `app/lib/progress-bar.js`
+  (with `page-target.js`, `template.js`, `tier-order.js`, `money-format.js`),
+  used by the server (`evaluate/bar.server.js` re-exports it) and by the
+  drawer's instant bar (`drawer-src/src/rules.js`). Keep them dependency-free;
+  a change needs BOTH deploys. A separate drawer copy had drifted (it skipped
+  claim gifts + Settings milestones) and caused bar layout shift.
+- Custom milestones (Settings → Progress bar) have `display`: `with_others`
+  (default) | `only_this`. `only_this` is allowed only on page-targeted
+  milestones; on its page the bar shows only it and gift offers + claim gifts
+  pause (`offersPausedOnPage`); gifts already in the cart stay.
 - Upsells: `upsell-recs.js` picks the candidates (cart-based product rules from
   the `UpsellRule` table, then the default list); `upsell-rank.js` orders them
   (gap-filler, Shopify recommendations, performance). Upsell analytics use the
@@ -62,3 +77,11 @@ Prisma/Postgres; deployed on Fly.io; Sentry monitoring; two Shopify Functions
   Enabling `checkJs`/`.jsx` is a large triage deferred until after launch.
 - Legacy `storefront/src/*` is superseded by `app/drawer-src/src/*` (both
   esbuild to the same `cartmax.js`); the drawer build is canonical.
+- Trigger sources: `app/lib/line-match.js` decides which cart lines a
+  promotion / bar milestone counts (whole cart, specific products, or a
+  collection) and is shared by the server, the drawer and the progress bar
+  (both deploys). Collections are resolved to product IDs on save
+  (`collection-products.server.js`, cap 2500) and refreshed by the
+  collections/update, collections/delete and products/update webhooks. A
+  collection saved before this has no product list and still counts the whole
+  cart until re-saved. The volume Function filters on `product_ids` per offer.

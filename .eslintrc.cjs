@@ -24,6 +24,8 @@ module.exports = {
     "!**/.client",
     // Build artifacts / generated code — lint the source, not the output.
     "extensions/cart-max-drawer/assets/cartmax.js",
+    // Vendored dotLottie player (built from node_modules by app/drawer-src/build.js).
+    "extensions/cart-max-drawer/assets/cartx-lottie-*.js",
     "extensions/*/generated/**",
     "extensions/*/dist/**",
   ],

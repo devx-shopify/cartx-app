@@ -1,50 +1,20 @@
 import { getActiveEntries, customerMatchesTags } from '../helpers.server.js'
 import { LINE_PROPS } from '../constants.js'
+import { offerTriggered, volumeQualifyingQty } from '../line-match.js'
 
 function normalizeId(id) {
   const s = String(id)
   return s.startsWith('gid://') ? s.split('/').pop() : s
 }
 
+// Trigger + volume counting live in the shared matcher (app/lib/line-match.js)
+// so the drawer counts exactly the same lines.
 function evaluateTrigger(offer, cart, adjustedTotal, adjustedQty) {
-  // Product presence trigger — fires when any source variant is in cart
-  if (offer.source?.type === 'product') {
-    const ids = (offer.source.product_variant_ids || []).map(normalizeId)
-    return cart.items.some((item) => ids.includes(normalizeId(item.variant_id)))
-  }
-
-  let scopeTotal = adjustedTotal
-  let scopeQty = adjustedQty
-
-  // Collection scoping — only count items from that collection
-  // Note: collection matching requires product metadata; for now use full cart
-  // This will be enhanced when collection data is available from evaluate-cart request
-
-  const priceMet =
-    offer.trigger.price_threshold && scopeTotal >= offer.trigger.price_threshold
-  const qtyMet =
-    offer.trigger.quantity_threshold &&
-    scopeQty >= offer.trigger.quantity_threshold
-
-  return priceMet || qtyMet
+  return offerTriggered(offer, cart.items, adjustedTotal, adjustedQty)
 }
 
-// ── Volume discount helpers ─────────────────────────────────
-
 function countQualifyingItems(offer, cart) {
-  const items = cart.items || []
-  if (offer.source?.type === 'product') {
-    const ids = (offer.source.product_variant_ids || []).map(normalizeId)
-    return items.reduce((sum, item) => {
-      if (item.properties?.[LINE_PROPS.FREEBIE] === 'true') return sum
-      return ids.includes(normalizeId(item.variant_id)) ? sum + item.quantity : sum
-    }, 0)
-  }
-  // Collection or no source — count all non-freebie items
-  return items.reduce((sum, item) => {
-    if (item.properties?.[LINE_PROPS.FREEBIE] === 'true') return sum
-    return sum + item.quantity
-  }, 0)
+  return volumeQualifyingQty(offer, cart.items)
 }
 
 function getActiveVolumeTier(offer, qualifyingQty) {
@@ -80,10 +50,13 @@ export function evaluateOffers(
   adjustedTotal,
   adjustedQty,
   page,
-  customer
+  customer,
+  { paused = false } = {}
 ) {
   const eligible = offers.filter((o) => o.enabled && customerMatchesTags(o, customer))
   const active = getActiveEntries(page, eligible)
+  // `paused` is a boolean or a per-offer predicate (pausedOnPage).
+  const isPaused = typeof paused === 'function' ? paused : () => paused
   const toAdd = []
   const toDisplay = []
   const triggeredOfferIds = new Set()
@@ -109,6 +82,13 @@ export function evaluateOffers(
       })
       continue
     }
+
+    // An "Only this milestone" custom milestone on this page pauses gift
+    // offers here ("Only this page's promotions" pauses the "All pages" ones):
+    // nothing new is added or shown. Gifts already in the cart are kept by the
+    // cross-page pass below. (Volume discounts are applied by the Function
+    // wherever the cart is, so they're still reported above.)
+    if (isPaused(offer)) continue
 
     const triggered = evaluateTrigger(offer, cart, adjustedTotal, adjustedQty)
     if (!triggered) continue
@@ -148,6 +128,10 @@ export function evaluateOffers(
             variant_id: vid,
             title: data?.title || '',
             image: data?.image || '',
+            // Absent on offers saved before prices were stored; the card then
+            // shows the title only.
+            price: data?.price || '',
+            compare_at_price: data?.compare_at_price || '',
             in_cart: alreadyInCart(cart, vid, offer.id),
             available: true,
           }

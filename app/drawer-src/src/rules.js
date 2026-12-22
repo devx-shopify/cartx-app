@@ -4,75 +4,30 @@
 // Used when config is cached — avoids server roundtrip.
 // =============================================================
 
-import { normalizeVariantId as normalizeId, formatMoneyTemplate } from './helpers';
+import { normalizeVariantId as normalizeId, storeMoneyFormat } from './helpers';
 import { adjustedTotal, adjustedQty } from '../../lib/upsell-rank.js';
 // ^ shared with the server (helpers.server.js re-exports the same functions),
 // so qualifying spend is computed identically on both sides.
-
-function pageMatch(handles, path) {
-  if (!handles || handles.length === 0) return false;
-  if (handles.indexOf('/') !== -1) return true;
-  var clean = path.split('?')[0];
-  return handles.indexOf(clean) !== -1;
-}
+import { pageMatch, customerMatchesTags, pausedOnPage } from '../../lib/page-target.js';
+import { buildBar } from '../../lib/progress-bar.js';
+import { offerTriggered } from '../../lib/line-match.js';
+// ^ also shared with the server: the instant bar is built by the SAME code as
+// the server's, so no milestone pops in when the server result lands.
 
 // ── Evaluate offers (mirrors triggers.server.js) ──────────
 
-function normalizeTag(t) {
-  return String(t).trim().toLowerCase();
-}
-
-// Client mirror of customerMatchesTags from helpers.server.js.
-// Keeps optimistic local eval in sync with server filtering, otherwise
-// an offer can flash on screen before the server response removes it.
-function customerMatchesTags(rule, customer) {
-  var target = rule && rule.customer_tags;
-  if (!target) return true;
-  var required = (target.required_any || []).map(normalizeTag).filter(Boolean);
-  var excluded = (target.excluded || []).map(normalizeTag).filter(Boolean);
-  var tags = ((customer && customer.tags) || []).map(normalizeTag);
-  if (excluded.length) {
-    for (var i = 0; i < excluded.length; i++) {
-      if (tags.indexOf(excluded[i]) !== -1) return false;
-    }
-  }
-  if (required.length) {
-    var matched = false;
-    for (var j = 0; j < required.length; j++) {
-      if (tags.indexOf(required[j]) !== -1) { matched = true; break; }
-    }
-    if (!matched) return false;
-  }
-  return true;
-}
-
+// Shared with the server (app/lib/line-match.js): presence trigger for
+// "specific products", collection-scoped totals for "a collection".
 function evaluateTrigger(offer, cart, adjTotal, adjQty) {
-  // Product-presence trigger — fires when any source variant is in the cart
-  // (e.g. a product-page gift with an empty `trigger: {}`). Mirrors the server
-  // (triggers.server.js); without this the local AJAX-cart reconcile can never
-  // add such a gift, since it drives gift add/remove from local eval, not the
-  // server's to_add.
-  if (offer.source && offer.source.type === 'product') {
-    // Compare as strings: `product_variant_ids` are gids that normalize to a
-    // numeric STRING, but a /cart.js line's `variant_id` is a NUMBER that
-    // normalizeVariantId leaves untouched — so `indexOf` (strict ===) never
-    // matches without coercing both sides. (The server's normalizeId does
-    // String(id); mirror that here.) Getting this wrong makes the offer read as
-    // "not triggered" locally, which yanks the just-added gift back out.
-    var ids = (offer.source.product_variant_ids || []).map(function (v) {
-      return String(normalizeId(v));
-    });
-    return (cart.items || []).some(function (li) {
-      return ids.indexOf(String(normalizeId(li.variant_id))) !== -1;
-    });
-  }
-  var t = offer.trigger || {};
-  var priceMet = t.price_threshold && adjTotal >= t.price_threshold;
-  var qtyMet = t.quantity_threshold && adjQty >= t.quantity_threshold;
-  return priceMet || qtyMet;
+  return offerTriggered(offer, cart.items || [], adjTotal, adjQty);
 }
 
-export function evaluateOffers(offers, cart, adjTotal, adjQty, page, customer) {
+// `paused`: boolean or per-offer predicate (pausedOnPage). An "Only this
+// milestone" custom milestone on this page pauses every gift here; "Only this
+// page's promotions" pauses the ones not targeted at this page. Triggers are
+// still worked out so gifts already in the
+// cart are kept (mirrors the server's evaluateOffers).
+export function evaluateOffers(offers, cart, adjTotal, adjQty, page, customer, paused) {
   var toAdd = [];
   var toRemove = [];
   var triggeredIds = {};
@@ -81,6 +36,7 @@ export function evaluateOffers(offers, cart, adjTotal, adjQty, page, customer) {
   // keeps a gift line only if it appears here under its own offer id — so a
   // line survives ONLY while its offer still lists that exact variant.
   var triggeredGiftVids = {};
+  var isPaused = typeof paused === 'function' ? paused : function () { return !!paused; };
 
   for (var i = 0; i < offers.length; i++) {
     var offer = offers[i];
@@ -102,7 +58,7 @@ export function evaluateOffers(offers, cart, adjTotal, adjQty, page, customer) {
         }
         triggeredGiftVids[offer.id] = grantSet;
       }
-      if (offer.reward && offer.reward.type === 'auto_add_gift' && offer.reward.add_mode === 'auto') {
+      if (!isPaused(offer) && offer.reward && offer.reward.type === 'auto_add_gift' && offer.reward.add_mode === 'auto') {
         var giftVids = offer.reward.gift_variants || [];
         for (var g = 0; g < giftVids.length; g++) {
           // String()-coerce both sides: gift_variants are gids (→ numeric string)
@@ -199,84 +155,6 @@ export function evaluateClaimRemovals(claimGifts, items, adjTotal, adjQty, confi
   return removals;
 }
 
-// ── Build progress bar (simplified client-side) ───────────
-
-function buildBar(config, adjTotal, adjQty, page, moneyFormat, customer) {
-  if (!config.progress_bar || !config.progress_bar.enabled) return null;
-
-  var entries = [];
-
-  // Collect from offers
-  for (var i = 0; i < (config.offers || []).length; i++) {
-    var offer = config.offers[i];
-    if (!offer.bar || !offer.bar.show) continue;
-    if (!pageMatch(offer.page_handles, page)) continue;
-    if (!customerMatchesTags(offer, customer)) continue;
-    entries.push({
-      threshold: offer.trigger.price_threshold || offer.trigger.quantity_threshold,
-      trigger_type: offer.trigger.price_threshold ? 'price' : 'quantity',
-      label: offer.bar.label || '',
-      top_message: offer.bar.top_message || null,
-    });
-  }
-
-  if (entries.length === 0) return null;
-
-  // Sort by threshold
-  entries.sort(function (a, b) { return a.threshold - b.threshold; });
-
-  // Determine mode
-  var mode = entries.some(function (e) { return e.trigger_type === 'price'; }) ? 'price' : 'quantity';
-  var filtered = entries.filter(function (e) { return e.trigger_type === mode; });
-  if (filtered.length === 0) return null;
-
-  var currentValue = mode === 'price' ? adjTotal : adjQty;
-  var segmentWidth = 100 / filtered.length;
-  var progress = 0;
-  var topMessage = null;
-  var tiers = [];
-  var prevThreshold = 0;
-
-  for (var t = 0; t < filtered.length; t++) {
-    var tier = filtered[t];
-    var state;
-    if (currentValue >= tier.threshold) {
-      state = 'active';
-      progress += segmentWidth;
-    } else if (!topMessage) {
-      state = 'next';
-      var remaining = tier.threshold - currentValue;
-      var segmentRange = tier.threshold - prevThreshold;
-      var segmentProgress = segmentRange > 0 ? (currentValue - prevThreshold) / segmentRange : 0;
-      progress += segmentProgress * segmentWidth;
-      if (tier.top_message) {
-        var formatted = formatMoneyTemplate(moneyFormat, remaining);
-        topMessage = tier.top_message.replace(/\[\[\s*price\s*\]\]/gi, formatted);
-      }
-    } else {
-      state = 'inactive';
-    }
-    prevThreshold = tier.threshold;
-    tiers.push({
-      threshold: tier.threshold,
-      label: tier.label,
-      state: state,
-    });
-  }
-
-  if (topMessage === null && currentValue >= filtered[filtered.length - 1].threshold) {
-    topMessage = config.progress_bar.all_complete_message || null;
-  }
-
-  return {
-    enabled: true,
-    mode: mode,
-    progress_pct: Math.min(progress, 100),
-    top_message: topMessage,
-    tiers: tiers,
-  };
-}
-
 // ── Main: evaluate cart locally ───────────────────────────
 
 export function localEvaluate(cachedConfig, cart, customer) {
@@ -294,12 +172,13 @@ export function localEvaluate(cachedConfig, cart, customer) {
   // mis-resolved config, exactly as evaluateOffers gates freebie removal.
   var configPopulated = cfgOffers.length > 0 || cfgClaims.length > 0;
 
-  var offerResult = evaluateOffers(cfgOffers, cart, adjTotal, adjQty, page, customer);
+  var paused = pausedOnPage(cachedConfig, page, customer);
+  var offerResult = evaluateOffers(cfgOffers, cart, adjTotal, adjQty, page, customer, paused);
   var claimRemovals = evaluateClaimRemovals(cfgClaims, items, adjTotal, adjQty, configPopulated);
   if (claimRemovals.length) {
     offerResult.to_remove = (offerResult.to_remove || []).concat(claimRemovals);
   }
-  var bar = buildBar(cachedConfig, adjTotal, adjQty, page, cachedConfig.money_format || '', customer);
+  var bar = buildBar(cachedConfig, page, adjTotal, adjQty, cachedConfig.money_format || storeMoneyFormat(), customer, cart.items || []);
 
   // Ribbon from next locked tier
   var ribbonMessage = null;

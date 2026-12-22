@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { orderTiers, defaultTierOrder, isDefaultTierOrder, outOfAmountOrder } from "../lib/tier-order.js";
 import { useLoaderData, useFetcher, useOutletContext } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { ThemeCopyCard, ThemeSwitcher } from "./app.jsx";
@@ -12,6 +13,7 @@ import {
   getSelectedTheme,
 } from "../lib/config.server.js";
 import { generateId } from "../lib/helpers.server.js";
+import { resolveCollectionSources } from "../lib/collection-products.server.js";
 import { markStep } from "../lib/onboarding.server.js";
 import TargetingSection from "../components/TargetingSection.jsx";
 import VStack from "../components/VStack.jsx";
@@ -78,17 +80,15 @@ export const loader = async ({ request }) => {
       threshold: m.trigger.threshold,
       type: m.trigger.type,
       enabled: m.enabled,
+      only_this: m.display === "only_this",
+      page_only: m.display === "page_only",
       can_toggle: true,
     });
   }
 
-  // Sort lineup by saved tier_order; unsaved items append in their natural order
+  // Same order the cart uses: the saved tier_order, with anything not in it
+  // slotted in by amount (or by amount alone when nothing was reordered).
   const order = config.progress_bar.tier_order || [];
-  const indexOf = (id) => {
-    const i = order.indexOf(id);
-    return i === -1 ? Number.MAX_SAFE_INTEGER : i;
-  };
-  lineup.sort((a, b) => indexOf(a.id) - indexOf(b.id));
 
   return {
     progressBar: config.progress_bar,
@@ -96,9 +96,37 @@ export const loader = async ({ request }) => {
     upsellRuleCount: await countRules(shopId, themeId),
     bottomRibbon: config.bottom_ribbon,
     crossPageRemoval: config.cross_page_removal_behavior,
-    lineup,
+    lineup: orderTiers(lineup, order),
   };
 };
+
+// "Only this milestone" / "Only this page's promotions" are kept only on
+// page-targeted milestones: on "All pages" they would take over every page.
+const PAGE_DISPLAYS = ["only_this", "page_only"];
+function milestoneDisplay(display, pageHandles) {
+  return PAGE_DISPLAYS.includes(display) && !pageHandles.includes("/") ? display : undefined;
+}
+
+// Clean a submitted milestone source; resolve a collection's products now so
+// the bar can count only its lines (refreshed later by webhooks).
+async function milestoneSource(admin, source, warnings) {
+  if (!source || typeof source !== "object") return undefined;
+  if (source.type === "products") {
+    const ids = (source.product_ids || []).map(String).filter(Boolean);
+    if (!ids.length) return undefined;
+    const products = (source.products || [])
+      .filter((p) => p && p.id)
+      .map((p) => ({ id: String(p.id), ...(p.title ? { title: String(p.title) } : {}) }));
+    return { type: "products", product_ids: ids, ...(products.length ? { products } : {}) };
+  }
+  if (source.type === "collection" && source.collection_id) {
+    const out = { type: "collection", collection_id: String(source.collection_id) };
+    if (source.collection_title) out.collection_title = String(source.collection_title);
+    warnings.push(...(await resolveCollectionSources(admin, [out])));
+    return out;
+  }
+  return undefined;
+}
 
 export const action = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
@@ -106,22 +134,27 @@ export const action = async ({ request }) => {
   const { shopId, themeId } = await getShopAndTheme(admin, session, preferred);
   const config = await loadConfig(shopId, themeId);
   const body = await request.json();
+  const warnings = [];
 
   if (body._action === "add_milestone") {
+    const pageHandles = Array.isArray(body.page_handles)
+      ? body.page_handles
+      : body.page_handles.split(",").map((h) => h.trim()).filter(Boolean);
     config.progress_bar.visual_milestones.push({
       id: generateId(),
       enabled: true,
       trigger: { type: body.trigger_type, threshold: Number(body.threshold) },
       label: body.label,
       sub_label: body.sub_label || undefined,
+      top_message: (body.top_message || "").trim() || undefined,
       icon_url: body.icon_url || undefined,
-      page_handles: Array.isArray(body.page_handles)
-        ? body.page_handles
-        : body.page_handles.split(",").map((h) => h.trim()).filter(Boolean),
+      page_handles: pageHandles,
       page_targets: body.page_targets,
+      source: await milestoneSource(admin, body.source, warnings),
+      display: milestoneDisplay(body.display, pageHandles),
     });
     await saveConfig(shopId, themeId, config);
-    return { ok: true };
+    return { ok: true, warnings };
   }
   if (body._action === "delete_milestone") {
     config.progress_bar.visual_milestones = config.progress_bar.visual_milestones.filter((m) => m.id !== body.id);
@@ -139,15 +172,18 @@ export const action = async ({ request }) => {
     if (milestone) {
       milestone.label = body.label;
       milestone.sub_label = body.sub_label || undefined;
+      milestone.top_message = (body.top_message || "").trim() || undefined;
       milestone.trigger = { type: body.trigger_type, threshold: Number(body.threshold) };
       milestone.page_handles = Array.isArray(body.page_handles)
         ? body.page_handles
         : body.page_handles.split(",").map((h) => h.trim()).filter(Boolean);
       milestone.page_targets = body.page_targets;
+      milestone.source = await milestoneSource(admin, body.source, warnings);
+      milestone.display = milestoneDisplay(body.display, milestone.page_handles);
       if (typeof body.icon_url === "string") milestone.icon_url = body.icon_url || undefined;
     }
     await saveConfig(shopId, themeId, config);
-    return { ok: true };
+    return { ok: true, warnings };
   }
 
   config.progress_bar.enabled = body.progress_bar_enabled;
@@ -288,6 +324,12 @@ function TierRow({
           {isMilestone && !item.enabled && (
             <s-badge tone="warning">Off</s-badge>
           )}
+          {isMilestone && item.only_this && (
+            <s-badge tone="info">Only this milestone</s-badge>
+          )}
+          {isMilestone && item.page_only && (
+            <s-badge tone="info">Only this page's promotions</s-badge>
+          )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
           <s-badge tone={SOURCE_TONE[item.source_label] || undefined}>{item.source_label}</s-badge>
@@ -334,10 +376,55 @@ function TierRow({
 function MilestoneFormFields({ initial, onSubmit, onCancel, submitting, submitLabel }) {
   const [label, setLabel] = useState(initial?.label ?? "");
   const [subLabel, setSubLabel] = useState(initial?.sub_label ?? "");
+  const [topMessage, setTopMessage] = useState(initial?.top_message ?? "");
   const [triggerType, setTriggerType] = useState(initial?.trigger?.type ?? "price");
   const [threshold, setThreshold] = useState(String(initial?.trigger?.threshold ?? ""));
   const [pageHandles, setPageHandles] = useState(initial?.page_handles?.length ? initial.page_handles : ["/"]);
   const [pageTargets, setPageTargets] = useState(initial?.page_targets);
+  const [display, setDisplay] = useState(
+    PAGE_DISPLAYS.includes(initial?.display) ? initial.display : "with_others",
+  );
+  const allPages = pageHandles.includes("/");
+  // What counts toward the threshold: whole cart, chosen products, or a collection.
+  const [sourceType, setSourceType] = useState(initial?.source?.type ?? "cart");
+  const [sourceProducts, setSourceProducts] = useState(
+    initial?.source?.products ??
+      (initial?.source?.product_ids || []).map((id) => ({ id })),
+  );
+  const [collection, setCollection] = useState(
+    initial?.source?.collection_id
+      ? { id: initial.source.collection_id, title: initial.source.collection_title || "" }
+      : null,
+  );
+
+  async function pickSourceProducts() {
+    const selection = await shopify.resourcePicker({
+      type: "product",
+      multiple: true,
+      action: "select",
+      filter: { variants: false },
+      selectionIds: sourceProducts.map((p) => ({
+        id: String(p.id).startsWith("gid://") ? p.id : `gid://shopify/Product/${p.id}`,
+      })),
+    });
+    if (selection) {
+      setSourceProducts(selection.map((p) => ({ id: String(p.id).split("/").pop(), title: p.title })));
+    }
+  }
+  async function pickSourceCollection() {
+    const selection = await shopify.resourcePicker({ type: "collection", multiple: false, action: "select" });
+    if (selection?.[0]) setCollection({ id: selection[0].id, title: selection[0].title || "" });
+  }
+
+  function buildSource() {
+    if (sourceType === "products" && sourceProducts.length) {
+      return { type: "products", product_ids: sourceProducts.map((p) => p.id), products: sourceProducts };
+    }
+    if (sourceType === "collection" && collection) {
+      return { type: "collection", collection_id: collection.id, collection_title: collection.title || undefined };
+    }
+    return undefined;
+  }
 
   function handleSubmit() {
     if (!label.trim() || !threshold) return;
@@ -345,10 +432,13 @@ function MilestoneFormFields({ initial, onSubmit, onCancel, submitting, submitLa
     onSubmit({
       label,
       sub_label: subLabel,
+      top_message: topMessage,
       trigger_type: triggerType,
       threshold,
       page_handles: pageHandles,
       page_targets: pageTargets,
+      display: allPages ? "with_others" : display,
+      source: buildSource(),
     });
   }
 
@@ -359,6 +449,13 @@ function MilestoneFormFields({ initial, onSubmit, onCancel, submitting, submitLa
           <s-text-field label="Label" value={label} onInput={(e) => setLabel(e.target.value)} placeholder="Free Shipping" />
           <s-text-field label="Sub label" value={subLabel} onInput={(e) => setSubLabel(e.target.value)} />
         </div>
+        <s-text-field
+          label="Top message"
+          value={topMessage}
+          onInput={(e) => setTopMessage(e.target.value)}
+          placeholder={triggerType === "quantity" ? "Add [[ qty ]] more to get Buy 1 Get 1" : "Add [[ price ]] more to unlock free shipping"}
+          details="Shown above the bar while this is the next goal. [[ qty ]] = items still needed, [[ price ]] = amount still needed. Leave empty for no message."
+        />
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
           <s-select label="Trigger type" value={triggerType} onChange={(e) => setTriggerType(e.target.value)}>
             <s-option value="price">Price</s-option>
@@ -366,12 +463,63 @@ function MilestoneFormFields({ initial, onSubmit, onCancel, submitting, submitLa
           </s-select>
           <s-number-field label="Threshold" value={String(threshold)} onInput={(e) => setThreshold(e.target.value)} />
         </div>
+        <s-select
+          label="Counts toward this milestone"
+          value={sourceType}
+          onChange={(e) => setSourceType(e.target.value)}
+          details={
+            sourceType === "cart"
+              ? "Everything in the cart, after discounts (free gifts excluded)."
+              : "Only these items count toward the threshold, after discounts (free gifts excluded)."
+          }
+        >
+          <s-option value="cart">Entire cart</s-option>
+          <s-option value="products">Specific products</s-option>
+          <s-option value="collection">A collection</s-option>
+        </s-select>
+        {sourceType === "products" && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <s-button onClick={pickSourceProducts}>Select products</s-button>
+            {sourceProducts.length > 0 && (
+              <s-text color="subdued">
+                {sourceProducts.length === 1
+                  ? sourceProducts[0].title || "1 product"
+                  : `${sourceProducts.length} products`}
+              </s-text>
+            )}
+          </div>
+        )}
+        {sourceType === "collection" && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <s-button onClick={pickSourceCollection}>Select collection</s-button>
+            {collection && <s-badge tone="success">{collection.title || "Collection selected"}</s-badge>}
+          </div>
+        )}
         <TargetingSection
           pageHandles={pageHandles}
           pageTargets={pageTargets}
           onChange={({ page_handles, page_targets }) => { setPageHandles(page_handles); setPageTargets(page_targets); }}
           heading="Milestone targeting"
         />
+        <s-select
+          label="Display"
+          value={allPages ? "with_others" : display}
+          onChange={(e) => setDisplay(e.target.value)}
+          details={
+            allPages
+              ? "Target specific pages to show only this milestone there."
+              : display === "only_this"
+                ? "On its pages the bar shows only this milestone, and gift offers and claim gifts pause there. Gifts already in the cart stay."
+                : display === "page_only"
+                  ? "On its pages the bar shows every milestone, offer and claim gift targeted at that page. \"All pages\" ones are hidden there and their gifts pause. Gifts already in the cart stay."
+                  : "Shown together with the other milestones on its pages."
+          }
+          {...(allPages ? { disabled: true } : {})}
+        >
+          <s-option value="with_others">With other milestones</s-option>
+          <s-option value="only_this">Only this milestone</s-option>
+          <s-option value="page_only">Only this page's promotions</s-option>
+        </s-select>
         <div style={{ display: "flex", gap: 8 }}>
           <s-button variant="primary" onClick={handleSubmit} {...(submitting ? { disabled: true } : {})}>
             {submitLabel ?? "Save"}
@@ -445,7 +593,7 @@ export default function Settings() {
         .map((t) => incomingById.get(t.id));
       const existingIds = new Set(kept.map((t) => t.id));
       const added = data.lineup.filter((t) => !existingIds.has(t.id));
-      return [...kept, ...added];
+      return added.length ? orderTiers([...kept, ...added], kept.map((t) => t.id)) : kept;
     });
     initialRef.current = snapshot();
   }, [data, snapshot]);
@@ -465,7 +613,10 @@ export default function Settings() {
   }, [pbEnabled, allCompleteMessage, lineup, ribbonEnabled, oosOverride, crossPageBehavior, data]);
 
   useEffect(() => {
-    if (fetcher.data?.ok) shopify.toast.show("Settings saved");
+    if (fetcher.data?.ok) {
+      const w = fetcher.data.warnings || [];
+      shopify.toast.show(w.length ? w[0] : "Settings saved", w.length ? { isError: true, duration: 8000 } : undefined);
+    }
   }, [fetcher.data, shopify]);
 
   function handleSave() {
@@ -474,7 +625,9 @@ export default function Settings() {
       all_complete_message: allCompleteMessage,
       bottom_ribbon: { enabled: ribbonEnabled, oos_message_override: oosOverride || "" },
       cross_page_removal_behavior: crossPageBehavior,
-      tier_order: lineup.map((t) => t.id),
+      // An order that matches the default is saved as "no manual order", so
+      // milestones added later keep falling into place by amount.
+      tier_order: isDefaultTierOrder(lineup) ? [] : lineup.map((t) => t.id),
     };
     fetcher.submit(JSON.stringify(payload), { method: "POST", encType: "application/json" });
   }
@@ -547,6 +700,10 @@ export default function Settings() {
   }
   function handleDragEnd() { setDragId(null); setDragOverId(null); }
 
+  const lineupIsDefault = isDefaultTierOrder(lineup);
+  const reversed = outOfAmountOrder(lineup);
+  const amountLabel = (t) => (t.type === "price" ? `₹${t.threshold}` : `${t.threshold} items`);
+
   return (
     <>
       <ui-save-bar id="settings-save-bar">
@@ -573,7 +730,7 @@ export default function Settings() {
                 value={allCompleteMessage}
                 onInput={(e) => setAllCompleteMessage(e.target.value)}
                 placeholder="You unlocked all rewards!"
-                details="Shown above the bar when every milestone has been reached."
+                details="Shown above the bar when every milestone has been reached. Use **double asterisks** for bold text."
               />
 
               {lineup.length > 0 && (
@@ -582,10 +739,16 @@ export default function Settings() {
                     <s-text fontWeight="semibold">Bar tier order</s-text>
                     <div style={{ marginTop: 2 }}>
                       <s-text color="subdued" variant="bodySm">
-                        Drag to reorder. Activation is still based on each tier's threshold — only the visual position changes.
+                        Ordered by trigger amount. Drag to reorder. Activation is still based on each tier's threshold — only the visual position changes.
                       </s-text>
                     </div>
                   </div>
+                  {reversed.length > 0 && (
+                    <s-banner tone="info">
+                      {amountLabel(reversed[0][0])} is placed before {amountLabel(reversed[0][1])}. Customers will see a
+                      reached milestone after one that isn&apos;t reached yet. Reset to sort by amount.
+                    </s-banner>
+                  )}
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     {lineup.map((item, i) => {
                       const isMilestone = item.source === "milestone";
@@ -634,6 +797,14 @@ export default function Settings() {
                     })}
                   </div>
                 </VStack>
+              )}
+
+              {lineup.length > 1 && !lineupIsDefault && (
+                <div>
+                  <s-button variant="tertiary" onClick={() => setLineup(defaultTierOrder(lineup))}>
+                    Reset to default order
+                  </s-button>
+                </div>
               )}
 
               <MilestoneForm onAdd={addMilestone} submitting={submitting} />
